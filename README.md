@@ -8,7 +8,18 @@ Interoperability is still experimental. In particular, reception from ESP8266 to
 
 ## Download firmware
 
-Open a successful [Firmware run](https://github.com/sleeply4cat/2glora/actions/workflows/firmware.yml) and download individual `.bin` files from Artifacts. Filenames include the board, PlatformIO environment, commit and flash offset. ESP8266 uses one image at `0x0`. For a fresh ESP32-S3 installation, use the bootloader at `0x0`, partition table at `0x8000` and application at `0x10000` from the same environment and run.
+Download individual binaries from a successful [Firmware run](https://github.com/sleeply4cat/2glora/actions/workflows/firmware.yml). Each job summary includes SHA-256 checksums.
+
+| Role | ESP32-S3 full image | ESP8266 full image |
+| --- | --- | --- |
+| Companion | `mc-companion-merged.bin` | `mc-companion-esp8266.bin` |
+| Repeater | `mc-repeater-merged.bin` | `mc-repeater-esp8266.bin` |
+| KISS | `mc-kiss-s3-merged.bin` | `mc-kiss-esp8266.bin` |
+| Standalone | `esp32-s3-merged.bin` | `receiver-relay.bin` |
+
+Write full images at `0x0`. MeshCore Flasher uses the exact `-merged.bin` suffix to select this address on ESP32-S3. Keep the filename intact.
+
+**Full ESP32-S3 images overwrite NVS, including the KISS key.** To preserve NVS when updating with the same partition layout, use the matching `-0x10000.bin` application at `0x10000`.
 
 ## Build from a fresh clone
 

@@ -19,15 +19,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {board: esp32s3, target: mc-companion, project: meshcore}
-          - {board: esp32s3, target: mc-repeater, project: meshcore}
-          - {board: esp32s3, target: mc-kiss, project: meshcore}
-          - {board: esp32s3, target: esp32-s3, project: core/esp32s3}
-          - {board: esp8266, target: mc-companion, project: meshcore/variants/2glora_8266}
-          - {board: esp8266, target: mc-repeater, project: meshcore/variants/2glora_8266}
-          - {board: esp8266, target: kiss-iq, project: meshcore/variants/2glora_8266}
-          - {board: esp8266, target: relay, project: core/esp8266/modem}
+          - {board: esp32s3, target: mc-companion, project: meshcore, image: mc-companion}
+          - {board: esp32s3, target: mc-repeater, project: meshcore, image: mc-repeater}
+          - {board: esp32s3, target: mc-kiss, project: meshcore, image: mc-kiss-s3}
+          - {board: esp32s3, target: esp32-s3, project: core/esp32s3, image: esp32-s3}
+          - {board: esp8266, target: mc-companion, project: meshcore/variants/2glora_8266, image: mc-companion-esp8266}
+          - {board: esp8266, target: mc-repeater, project: meshcore/variants/2glora_8266, image: mc-repeater-esp8266}
+          - {board: esp8266, target: kiss-iq, project: meshcore/variants/2glora_8266, image: mc-kiss-esp8266}
+          - {board: esp8266, target: relay, project: core/esp8266/modem, image: receiver-relay}
     env:
+      IMAGE: ${{ matrix.image }}
       BOARD: ${{ matrix.board }}
       PROJECT: ${{ matrix.project }}
       TARGET: ${{ matrix.target }}
@@ -53,30 +54,36 @@ jobs:
           else
             .venv/bin/pio run -d "$PROJECT" -e "$TARGET"
           fi
+      - name: Package ESP32-S3 images
+        if: matrix.board == 'esp32s3'
+        shell: bash
+        run: |
           src="$PROJECT/.pio/build/$TARGET"
-          prefix="2glora-$BOARD-$TARGET-${GITHUB_SHA:0:8}"
-          if [[ "$BOARD" == esp32s3 ]]; then
-            cp "$src/bootloader.bin" "$prefix-bootloader-0x0.bin"
-            cp "$src/partitions.bin" "$prefix-partitions-0x8000.bin"
-            cp "$src/firmware.bin" "$prefix-firmware-0x10000.bin"
-          else
-            cp "$src/firmware.bin" "$prefix-firmware-0x0.bin"
+          if [[ "$PROJECT" == meshcore ]]; then
+            grep -qx '#define CONFIG_BOOTLOADER_LOG_LEVEL 0' "$src/bootloader/config/sdkconfig.h"
           fi
-          sha256sum "$prefix"-*.bin
-      - uses: actions/upload-artifact@v7
+          .venv/bin/python -m pip install esptool==5.7.0
+          .venv/bin/python -m esptool --chip esp32s3 merge-bin \
+            --flash-mode dio --flash-freq 40m --flash-size 4MB \
+            -o "$IMAGE-merged.bin" 0x0 "$src/bootloader.bin" \
+            0x8000 "$src/partitions.bin" 0x10000 "$src/firmware.bin"
+          cp "$src/firmware.bin" "$IMAGE-0x10000.bin"
+          cmp -i 65536:0 "$IMAGE-merged.bin" "$IMAGE-0x10000.bin"
+      - name: Package ESP8266 image
+        if: matrix.board == 'esp8266'
+        run: cp "$PROJECT/.pio/build/$TARGET/firmware.bin" "$IMAGE.bin"
+      - name: Record checksums
+        run: sha256sum *.bin | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload full image
+        uses: actions/upload-artifact@v7
         with:
-          path: 2glora-*-firmware-*.bin
+          path: ${{ matrix.image }}${{ matrix.board == 'esp32s3' && '-merged' || '' }}.bin
           archive: false
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - name: Upload application
         if: matrix.board == 'esp32s3'
+        uses: actions/upload-artifact@v7
         with:
-          path: 2glora-*-bootloader-*.bin
-          archive: false
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: matrix.board == 'esp32s3'
-        with:
-          path: 2glora-*-partitions-*.bin
+          path: ${{ matrix.image }}-0x10000.bin
           archive: false
           if-no-files-found: error
