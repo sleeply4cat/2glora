@@ -47,11 +47,11 @@ static void tunePll(uint32_t centre) {
 bool glora_configure(const glora_config *config, int32_t offset) {
   if (!config || offset || !glora_valid_frequency(config->hz) ||
       !glora_valid_modulation(config->bandwidth, config->sf, config->cr)) return false;
-#ifndef KISS_IQ_TX
+#ifndef GLORA_IQ_TX
   if (config->bandwidth != 125000) return false;
 #endif
   if (config->power < -30 || config->power > 12) return false;
-  if (!wifiUp || config->hz != settings.hz || config->bandwidth != kissBandwidth) {
+  if (!wifiUp || config->hz != settings.hz || config->bandwidth != packetBandwidth) {
     // Set the analogue channel near the requested centre, then tune the PLL
     // directly. libphy's signed offset is expressed in 1/1024 MHz.
     int khz = config->hz / 1000;
@@ -61,11 +61,11 @@ bool glora_configure(const glora_config *config, int32_t offset) {
     resetGain();
     lastBusy = 0;
   }
-#ifdef KISS_IQ_TX
-  if (config->hz != settings.hz || config->bandwidth != kissBandwidth) observedAt = 0;
+#ifdef GLORA_IQ_TX
+  if (config->hz != settings.hz || config->bandwidth != packetBandwidth) observedAt = 0;
 #endif
-  if (config->bandwidth != kissBandwidth) {
-    kissBandwidth = config->bandwidth;
+  if (config->bandwidth != packetBandwidth) {
+    packetBandwidth = config->bandwidth;
     resetGain();
   }
   narrowBand = config->bandwidth == NBLORA_BW_NARROW;
@@ -81,7 +81,7 @@ unsigned glora_send(const glora_config *config, const uint8_t *data, unsigned le
   if (!data || !length || length > 255 || !stats || !config) return GLORA_INVALID;
   if (config != &settings && !glora_configure(config, 0)) return GLORA_INVALID;
   *stats = 0;
-  bool sent = relaySend(settings.sf, 0, data, length, settings.cr - 4, scale);
+  bool sent = sendFrame(settings.sf, 0, data, length, settings.cr - 4, scale);
   return sent ? GLORA_OK : GLORA_FAILED;
 }
 
@@ -90,16 +90,16 @@ unsigned glora_poll(unsigned window) {
   if (stopRequested && stopRequested()) return 0;
   if (!window) window = 6000;
   if (!Serial.available()) {
-    relayLimit = uint64_t(window) * 2 * kissBandwidth / 1000;
+    relayLimit = uint64_t(window) * 2 * packetBandwidth / 1000;
     relayPacket.len = 0;
-    streamBanks(kissBandwidth == 62500 ? 1280 : kissBandwidth == 125000 ? 640 : 394, 0, 64, settings.sf, true, acquisitionMode);
+    streamBanks(packetBandwidth == 62500 ? 1280 : packetBandwidth == 125000 ? 640 : 394, 0, 64, settings.sf, true, acquisitionMode);
     updateFloor(channelActive || relayPacket.len);
     if (channelActive) lastBusy = millis();
     if (relayPacket.len) {
       lastBusy = millis();
       ++totals.decoded;
       glora_signal signal{};
-#ifdef KISS_IQ_TX
+#ifdef GLORA_IQ_TX
       signal.cfo_hz = observedHz;
 #endif
       signal.snr_q2 = packetSnr;

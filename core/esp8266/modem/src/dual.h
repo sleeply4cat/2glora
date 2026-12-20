@@ -1,8 +1,8 @@
 #pragma once
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
 #define RX_RING_SIZE 16384u
 static bool narrowBand;
-#ifdef MC_ROLE
+#ifdef GLORA_SMALL_BUFFERS
 static uint8_t hostBytes[384];
 #else
 static uint8_t hostBytes[1056];
@@ -17,7 +17,7 @@ static inline void IRAM_ATTR drainHostFifo() {
 #endif
 // Cooperative ADC service. Deadlines always refer to the original CCOUNT grid.
 struct Pump {
-#ifdef KISS_IQ_TX
+#ifdef GLORA_IQ_TX
   unsigned fraction;
 #endif
   unsigned next, start, step, total, written, cfg, prev, qprev, low, late, half, miss, done, margin;
@@ -79,7 +79,7 @@ struct Pump {
       done = written + 1;
     ++written;
     next += step;
-#ifdef KISS_IQ_TX
+#ifdef GLORA_IQ_TX
     // 160 MHz / (2 * 203125) = 394 - 2/13 cycles per ADC sample.
     if (step == 394 && (fraction += 2) >= 13) {
       fraction -= 13;

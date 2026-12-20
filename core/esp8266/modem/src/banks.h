@@ -8,16 +8,16 @@ static unsigned relayLimit;
 static bool relayAbort;
 static Hit relayPacket;
 static int relayCfo;
-#ifdef KISS_IQ_TX
+#ifdef GLORA_IQ_TX
 static int observedHz;
 static uint32_t observedAt;
 #endif
-#ifdef RX_KISS
-static unsigned kissBandwidth = 125000;
+#ifdef GLORA_PACKET_RADIO
+static unsigned packetBandwidth = 125000;
 static int8_t packetSnr;
 static unsigned decodeErrors, ringOverruns, noSync, syncMisses;
 static bool channelActive;
-#include "kiss_gain.h"
+#include "packet_gain.h"
 #endif
 #endif
 struct Banks {
@@ -31,7 +31,7 @@ struct Banks {
 #endif
   // Direct FIFO writes keep interrupts masked and let the sampler preempt output.
   HOT void put(unsigned c) {
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
     return;
 #endif
     while (((U0S >> USTXC) & 255) >= 120)
@@ -59,7 +59,7 @@ struct Banks {
     put(10);
   }
   unsigned scan, hits, detected, frames, overrun, ffts, high, liveFrames, cycles, firstLost;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   Hit records[1];
 #else
   Hit records[36];
@@ -145,7 +145,7 @@ struct Banks {
         if (!overrun)
           firstLost = scan;
         ++overrun;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
         scan = (pump.written - RX_RING_SIZE + 768 + lag - 1) & ~(lag - 1);
 #else
         scan += lag;
@@ -161,7 +161,7 @@ struct Banks {
       pump.corr += pump.cpu() - startCorr;
       ++pump.windows;
 #endif
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
       // All packet roles send 32 upchirps. Defer expensive sync searches while
       // the expected sync position still contains repeated upchirps.
       if (hits >= 2 && !enhanced && correlated(scan + 5 * lag)) {
@@ -222,7 +222,7 @@ struct Banks {
           ok = false;
         }
         if (!ok && streaming) {
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
           if (rx->headerAt >= 0 && (rx->crcFailed || rx->parityFailed))
             ++decodeErrors;
           else if (rx->headerAt >= 0)
@@ -249,7 +249,7 @@ struct Banks {
               1);
           put(10);
         }
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
         if (!ok && rx->crcFailed && rx->headerAt >= 0 && rx->after > rx->headerAt) {
           scan = (rx->after - lag) & ~(lag - 1);
         } else
@@ -300,7 +300,7 @@ struct Banks {
 static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, unsigned sf = 6,
                             bool streaming = false, unsigned enhanced = 0) {
   if ((step != 640 && step != 1280
-#ifdef KISS_IQ_TX
+#ifdef GLORA_IQ_TX
        && step != 394
 #endif
       ) || (!streaming && (blocks < 2 || blocks > 10)) || sf < 6 ||
@@ -314,12 +314,12 @@ static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, uns
     Serial.println("B heap");
     return;
   }
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   static_assert(sizeof(Banks) < 8192, "records");
 #else
   static_assert(sizeof(Banks) < 6144, "records");
 #endif
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   static Banks *b;
   static unsigned prepared;
   if (!b) b = new ((uint8_t *)buf + RX_RING_SIZE) Banks{};
@@ -332,11 +332,11 @@ static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, uns
   b->lag = 2u << sf;
   b->scan = b->lag;
   b->ahead = sf == 6 ? 6144 : sf == 7 ? 10240 : (step == 640 ? 12288 : 16384);
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   b->ahead = 22 * b->lag;
 #endif
   tables = &b->tab;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   if (prepared != sf) {
     tables->prepare(sf);
     prepared = sf;
@@ -365,7 +365,7 @@ static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, uns
   pump.cfg = cfg;
   wr32(MAC_RX_CTRL, mac & ~MAC_RX_EN);
   wr32(RX_CTRL, rx | RX_CTRL_STOP);
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   beginGain();
 #endif
   noInterrupts();
@@ -381,7 +381,7 @@ static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, uns
     b->put('Y');
     b->put(10);
     while (true) {
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
       boundary += 1024;
 #else
       boundary += sf == 8 ? 1024 : 4096;
@@ -390,7 +390,7 @@ static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, uns
         pump.sample();
       service();
       WDT_FEED();
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
       observeGain();
       if (hostCount || (U0S & 255)) break;
 #else
@@ -410,7 +410,7 @@ static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, uns
 #ifdef RX_RELAY
       if (relayLimit && b->frames)
         break;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
       // End a quiet capture so beginGain can apply the recovered step.
       if (gainApplied && receiverGain.idleBlock(b->hits || b->accumulated))
         break;
@@ -438,13 +438,13 @@ static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, uns
     }
   unsigned dt = Pump::clock() - pump.start;
   wr32(IQ_CTRL, cfg);
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   endGain();
 #endif
   wr32(RX_CTRL, rx);
   wr32(MAC_RX_CTRL, mac);
   interrupts();
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   ringOverruns += b->overrun;
   channelActive = b->hits >= 1 || b->accumulated || receiverGain.active;
   if (gainApplied) receiverGain.finish(b->frames != 0);
@@ -453,12 +453,12 @@ static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, uns
   if (relayLimit) {
     if (b->frames && !relayAbort) {
       relayPacket.len = b->rx->length;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
       float ratio = float(b->rx->signalSum + 1) / (b->rx->noiseSum + 1);
       packetSnr = int8_t(fmaxf(-128, fminf(127, roundf(40 * log10f(ratio)))));
-#ifdef KISS_IQ_TX
+#ifdef GLORA_IQ_TX
       observedAt = millis();
-      observedHz = int(int64_t(b->rx->carrierFine) * kissBandwidth / (128 << sf));
+      observedHz = int(int64_t(b->rx->carrierFine) * packetBandwidth / (128 << sf));
 #endif
 #else
       relayCfo = b->rx->carrier;
@@ -466,7 +466,7 @@ static void HOT streamBanks(unsigned step, unsigned blocks, unsigned margin, uns
       memcpy(relayPacket.data, b->rx->data, relayPacket.len);
       relayPacket.ready = Pump::clock();
     }
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
     return;
 #endif
     Serial.printf("A pairs=%u half=%u miss=%u lost=%u heap=%u\r\n", pump.written,

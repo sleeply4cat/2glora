@@ -11,7 +11,7 @@ static unsigned IRAM_ATTR __attribute__((noinline)) emitSweeps(Sweep &s) {
   unsigned fraction = 0, late = 0, peak = 0, target = tick() + 3200;
   unsigned phase = 0;
   for (unsigned j = 0; j < s.count; j++) {
-#ifdef KISS_IQ_TX
+#ifdef GLORA_IQ_TX
     WDT_FEED();
 #endif
     unsigned w = s.word[j], sym = w < 256 ? w : 0;
@@ -23,11 +23,11 @@ static unsigned IRAM_ATTR __attribute__((noinline)) emitSweeps(Sweep &s) {
       delta = 0 - delta;
       inc = 0 - inc;
     }
-#ifndef KISS_IQ_TX
+#ifndef GLORA_IQ_TX
     phase = 0;
 #endif
     for (unsigned i = 0; i < length; i++) {
-#ifdef KISS_IQ_TX
+#ifdef GLORA_IQ_TX
       if ((i & 15) == 8 && hostCount < sizeof hostBytes && (U0S & 255))
         hostBytes[hostCount++] = U0F;
 #endif

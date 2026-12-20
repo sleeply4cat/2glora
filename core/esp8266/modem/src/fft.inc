@@ -10,7 +10,7 @@ template <int M> inline __attribute__((always_inline)) int fastTone(int pos, boo
       service();
     unsigned v = p[(pos + 2 * i) & (RX_RING_SIZE - 1)];
     int x = tables->val[v & 15], y = tables->val[v >> 4];
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
     int c = bins[256 + i].x, s = down ? -bins[256 + i].y : bins[256 + i].y;
 #else
     int k = (2 * i * (M - i)) & (4 * M - 1);
@@ -60,7 +60,7 @@ template <int M> inline __attribute__((always_inline)) int fastTone(int pos, boo
     }
   }
   unsigned best = 0;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   unsigned energy = 0;
 #endif
   int peak = 0;
@@ -69,7 +69,7 @@ template <int M> inline __attribute__((always_inline)) int fastTone(int pos, boo
       service();
     int x = bins[i].x >> (M / 128), y = bins[i].y >> (M / 128);
     unsigned power = x * x + y * y;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
     energy += power >> 9;
 #endif
     if (power > best) {
@@ -84,7 +84,7 @@ template <int M> inline __attribute__((always_inline)) int fastTone(int pos, boo
   IQ a = bins[(peak + M - 1) & (M - 1)], b = bins[peak], c = bins[(peak + 1) & (M - 1)];
   int x = b.x >> (M / 128), y = b.y >> (M / 128);
   int diff = ((a.x - c.x) >> (M / 128)) * x + ((a.y - c.y) >> (M / 128)) * y;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   if (rotation || payloadWindow) {
     signalSum += best >> 9;
     noiseSum += energy - (best >> 9);

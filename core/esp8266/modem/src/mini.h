@@ -18,7 +18,7 @@ static inline void service() {}
 #endif
 struct Tables {
   uint16_t rev[256];
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   int16_t peaks[8 * ((LORA_MAX_NIBBLES + 5) / 6)];
   uint8_t decoded[LORA_MAX_NIBBLES + 8];
   static constexpr unsigned capacity = LORA_MAX_PAYLOAD;
@@ -74,7 +74,7 @@ struct Mini {
   }
   HOT bool decodeAt(int at, int ref) {
     cached = 0;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
     sampleSlip = -delta(ref);
     signalSum = noiseSum = 0;
     if (tone(at + 8 * N) < 0) return false;
@@ -84,7 +84,7 @@ struct Mini {
     timing = error / 2;
     if (abs(timing) > 192) return false;
     carrierFine = ((up - timing + 64 * N) & (128 * N - 1)) - 64 * N;
-#if defined(ESP8266) && defined(KISS_IQ_TX)
+#if defined(ESP8266) && defined(GLORA_IQ_TX)
     // The payload FFT samples once per chip. Its CFO aliases modulo BW.
     // The other half-chip sample distinguishes the two possible carriers:
     // adding one bandwidth reverses the predicted half-chip phase.
@@ -106,7 +106,7 @@ struct Mini {
     }
 #endif
 #endif
-#if defined(RX_KISS) && defined(ESP8266)
+#if defined(GLORA_PACKET_RADIO) && defined(ESP8266)
     clock = {-timing * 512, 0, 0};
     if (circular && pump.written <= unsigned(at) + RX_RING_SIZE)
       seedClock(at, (up + 64) >> 7);
@@ -136,7 +136,7 @@ struct Mini {
     return (v < 0 ? -a : a) * 16;
   }
   int size, N, sf, start, carrier, count;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   uint8_t data[LORA_MAX_PAYLOAD];
 #else
   uint8_t data[64];
@@ -145,11 +145,11 @@ struct Mini {
     return ((x + N) & (2 * N - 1)) - N;
   }
   // Consecutive attempts at the same chip phase reuse all payload peaks.
-#ifndef RX_KISS
+#ifndef GLORA_PACKET_RADIO
   int16_t peaks[160];
 #endif
   int cached, after;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
   int sampleSlip = 0;
   int finePeak = 0, carrierFine = 0, timing = 0, rotation = 0;
   int cachedRotation = 0, cachedSize = 0;
@@ -236,7 +236,7 @@ struct Mini {
     ++count;
     if (circular) {
       ++shortFFTs;
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
       if (cachedSize != N || cachedRotation != rotation) prepareChirp();
 #endif
 #ifdef RX_PROFILE
@@ -312,7 +312,7 @@ struct Mini {
   HOT bool parse(int begin, int cfo) {
     // Sync locates the last eight upchirps, even on a longer preamble.
     int off = begin + 2 * LORA_LEAD_CHIPS_SF(8, sf, N);
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
     auto &peaks = tables->peaks;
     auto &nib = tables->decoded;
 #else
@@ -327,7 +327,7 @@ struct Mini {
         if (k >= int(sizeof peaks / sizeof peaks[0]))
           return false;
         if (k == cached) {
-#if defined(RX_KISS) && defined(ESP8266)
+#if defined(GLORA_PACKET_RADIO) && defined(ESP8266)
           int shift = (clock.position + 16384) >> 15;
           int position = off + shift;
           if (circular && !stale) {
@@ -431,7 +431,7 @@ struct Mini {
     } else
       crc = lora_frame_crc(data, len);
     if (crc != (r[0] | r[1] << 4 | r[2] << 8 | r[3] << 12)) {
-#ifdef RX_KISS
+#ifdef GLORA_PACKET_RADIO
       after = off;
       ++crcFailed;
 #else

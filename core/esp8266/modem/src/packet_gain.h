@@ -23,7 +23,7 @@ static bool gainApplied;
 static void updateFloor(bool busy) {
   if (!gainApplied || busy || !receiverGain.current) return;
   noiseFloor.select(receiverGain.measuredStep);
-  noiseFloor.sample(relativePower(receiverGain.current), 0, kissBandwidth, espProfile);
+  noiseFloor.sample(relativePower(receiverGain.current), 0, packetBandwidth, espProfile);
 }
 
 static void beginGain() {

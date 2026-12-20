@@ -19,7 +19,7 @@ static void acceptPacket(const uint8_t *data, unsigned length, const glora_signa
 
 static constexpr const char *powerFile = MC_COMPANION ? "/companion.power" : "/radio.power";
 static_assert(sizeof(Mini) <= sizeof capBuffer && sizeof(Sweep) <= sizeof capBuffer);
-static_assert(sizeof(RelayTx) <= RX_RING_SIZE / 2);
+static_assert(sizeof(FrameTx) <= RX_RING_SIZE / 2);
 GloraBoard board;
 GloraRadio radio_driver;
 SensorManager sensors;

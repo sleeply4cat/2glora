@@ -1,16 +1,9 @@
-/*
- * 2glora on the standard SDK: ESP-IDF start-up, then the vendor's firmware as it is.
- *
- * app_main() of the vendor (firmware/src/main.c) is the whole command loop, initialisation of
- * the link pins, of core 1 and of the radio included. It is compiled unmodified under the name
- * espdr_main (components/espdr) and runs here as the one task that owns the receiver. Core 1
- * is bare-metal: the vendor's start_core1() releases it into core1_main() as in the RAM image.
- */
+/* Standalone SDK entry point. The command interpreter owns the receiver. */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdlib.h>
 
-void espdr_main(void); /* the vendor's app_main */
+void espdr_main(void);
 void rf_layout_init(void); /* the capture banks out of the heaps, and checked */
 
 /* The RAM image gives this code 8 KiB of stack and never measured the need (GCC 13). */
