@@ -19,16 +19,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {board: esp32s3, target: mc-companion, project: meshcore, image: mc-companion}
-          - {board: esp32s3, target: mc-repeater, project: meshcore, image: mc-repeater}
-          - {board: esp32s3, target: mc-kiss, project: meshcore, image: mc-kiss-s3}
-          - {board: esp32s3, target: esp32-s3, project: core/esp32s3}
-          - {board: esp8266, target: mc-companion, project: meshcore/variants/2glora_8266, image: mc-companion-esp8266}
-          - {board: esp8266, target: mc-repeater, project: meshcore/variants/2glora_8266, image: mc-repeater-esp8266}
-          - {board: esp8266, target: kiss-iq, project: meshcore/variants/2glora_8266, image: mc-kiss-esp8266}
+          - {board: s3, target: mc-companion, project: meshcore, role: companion}
+          - {board: s3, target: mc-repeater, project: meshcore, role: repeater}
+          - {board: s3, target: mc-kiss, project: meshcore, role: kiss}
+          - {board: s3, target: esp32-s3, project: core/esp32s3}
+          - {board: esp8266, target: mc-companion, project: meshcore/variants/2glora_8266, role: companion}
+          - {board: esp8266, target: mc-repeater, project: meshcore/variants/2glora_8266, role: repeater}
+          - {board: esp8266, target: kiss-iq, project: meshcore/variants/2glora_8266, role: kiss}
           - {board: esp8266, target: relay, project: core/esp8266/modem}
     env:
-      IMAGE: ${{ matrix.image }}
+      IMAGE: mc-${{ matrix.role }}-${{ matrix.board }}
       BOARD: ${{ matrix.board }}
       PROJECT: ${{ matrix.project }}
       TARGET: ${{ matrix.target }}
@@ -49,13 +49,13 @@ jobs:
       - name: Build firmware
         shell: bash
         run: |
-          if [[ "$BOARD" == esp32s3 ]]; then
+          if [[ "$BOARD" == s3 ]]; then
             "$PROJECT/pio.sh" run -e "$TARGET"
           else
             .venv/bin/pio run -d "$PROJECT" -e "$TARGET"
           fi
       - name: Package ESP32-S3 images
-        if: matrix.image && matrix.board == 'esp32s3'
+        if: matrix.role && matrix.board == 's3'
         shell: bash
         run: |
           src="$PROJECT/.pio/build/$TARGET"
@@ -68,23 +68,23 @@ jobs:
           cp "$src/firmware.bin" "$IMAGE-0x10000.bin"
           cmp -i 65536:0 "$IMAGE-merged.bin" "$IMAGE-0x10000.bin"
       - name: Package ESP8266 image
-        if: matrix.image && matrix.board == 'esp8266'
+        if: matrix.role && matrix.board == 'esp8266'
         run: cp "$PROJECT/.pio/build/$TARGET/firmware.bin" "$IMAGE.bin"
       - name: Record checksums
-        if: matrix.image
+        if: matrix.role
         run: sha256sum *.bin | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload full image
-        if: matrix.image
+        if: matrix.role
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ matrix.image }}${{ matrix.board == 'esp32s3' && '-merged' || '' }}.bin
+          path: ${{ env.IMAGE }}${{ matrix.board == 's3' && '-merged' || '' }}.bin
           archive: false
           if-no-files-found: error
       - name: Upload application
-        if: matrix.image && matrix.board == 'esp32s3'
+        if: matrix.role && matrix.board == 's3'
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ matrix.image }}-0x10000.bin
+          path: ${{ env.IMAGE }}-0x10000.bin
           archive: false
           if-no-files-found: error
 
@@ -105,10 +105,10 @@ jobs:
         working-directory: firmware
         shell: bash
         run: |
-          images=(mc-{companion,repeater,kiss}-esp8266.bin)
-          for role in mc-companion mc-repeater mc-kiss-s3; do
-            cmp -i 65536:0 "$role-merged.bin" "$role-0x10000.bin"
-            images+=("$role-merged.bin" "$role-0x10000.bin")
+          images=()
+          for role in companion repeater kiss; do
+            images+=("mc-$role-esp8266.bin" "mc-$role-s3-merged.bin" "mc-$role-s3-0x10000.bin")
+            cmp -i 65536:0 "mc-$role-s3-merged.bin" "mc-$role-s3-0x10000.bin"
           done
           for image in "${images[@]}"; do
             test -s "$image"
@@ -124,15 +124,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          cat > notes.md <<NOTES
-          Built from [$GITHUB_SHA]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA).
-
-          - **ESP8266** — Flash the image for your role at \`0x0\`.
-          - **ESP32-S3, first installation** — Flash \`-merged.bin\` at \`0x0\`. This erases NVS. MeshCore Flasher uses the exact \`-merged.bin\` suffix to select the address.
-          - **ESP32-S3, update** — If the partition layout is unchanged, flash the matching \`-0x10000.bin\` at \`0x10000\` without erasing flash to preserve settings and device identity.
-
-          [Firmware table and installation instructions]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/README.md#download-firmware)
-          NOTES
+          tag=nightly
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag=$GITHUB_REF_NAME
+          fi
+          base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag"
+          {
+            echo '| MeshCore | ESP32-S3 first install | ESP32-S3 update | ESP8266 |'
+            echo '| --- | --- | --- | --- |'
+            for role in companion repeater kiss; do
+              label=${role^}
+              if [[ "$role" == kiss ]]; then label=KISS; fi
+              echo "| $label | [Full image]($base/mc-$role-s3-merged.bin) | [Application]($base/mc-$role-s3-0x10000.bin) | [Full image]($base/mc-$role-esp8266.bin) |"
+            done
+            echo
+            echo 'Flash full images at `0x0`. On ESP32-S3 this erases NVS. Keep the exact `-merged.bin` suffix for MeshCore Flasher.'
+            echo
+            echo 'To update ESP32-S3 with the same partition layout, flash the application at `0x10000` without erasing flash.'
+            echo
+            echo "[SHA256SUMS]($base/SHA256SUMS) · [Source ${GITHUB_SHA:0:8}]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA)"
+          } > notes.md
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
               --notes-file notes.md *.bin SHA256SUMS
@@ -147,13 +158,6 @@ jobs:
           title="Nightly (${GITHUB_SHA:0:8})"
           if gh release view nightly >/dev/null 2>&1; then
             gh release upload nightly --clobber *.bin SHA256SUMS
-            # Updating a release leaves assets that are no longer produced.
-            assets=$(gh release view nightly --json assets --jq '.assets[].name')
-            for old in esp32-s3-merged.bin esp32-s3-0x10000.bin receiver-relay.bin; do
-              if grep -Fxq "$old" <<< "$assets"; then
-                gh release delete-asset nightly "$old" --yes
-              fi
-            done
             gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" \
               -f sha="$GITHUB_SHA" -F force=true --silent
             gh release edit nightly --title "$title" --notes-file notes.md --prerelease

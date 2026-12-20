@@ -8,13 +8,13 @@ Interoperability is still experimental. In particular, reception from ESP8266 to
 
 ## Download firmware
 
-Download individual binaries from the [nightly prerelease](https://github.com/sleeply4cat/2glora/releases/tag/nightly), updated after successful builds of `master`. Tags matching `v*` publish separate [versioned releases](https://github.com/sleeply4cat/2glora/releases). Each release includes `SHA256SUMS`. To verify a single download on Linux, save both files in the same directory and run `sha256sum --ignore-missing -c SHA256SUMS`.
+Download individual binaries from the [nightly prerelease](https://github.com/sleeply4cat/2glora/releases/tag/nightly), updated after successful builds of `master`. Tags matching `v*` publish separate [versioned releases](https://github.com/sleeply4cat/2glora/releases). To verify a nightly download on Linux, save the binary and [`SHA256SUMS`](https://github.com/sleeply4cat/2glora/releases/download/nightly/SHA256SUMS) in the same directory and run `sha256sum --ignore-missing -c SHA256SUMS`.
 
-| Role | ESP32-S3 full image | ESP8266 full image |
-| --- | --- | --- |
-| Companion | `mc-companion-merged.bin` | `mc-companion-esp8266.bin` |
-| Repeater | `mc-repeater-merged.bin` | `mc-repeater-esp8266.bin` |
-| KISS | `mc-kiss-s3-merged.bin` | `mc-kiss-esp8266.bin` |
+| MeshCore | ESP32-S3 first install | ESP32-S3 update | ESP8266 |
+| --- | --- | --- | --- |
+| Companion | [`mc-companion-s3-merged.bin`](https://github.com/sleeply4cat/2glora/releases/download/nightly/mc-companion-s3-merged.bin) | [`mc-companion-s3-0x10000.bin`](https://github.com/sleeply4cat/2glora/releases/download/nightly/mc-companion-s3-0x10000.bin) | [`mc-companion-esp8266.bin`](https://github.com/sleeply4cat/2glora/releases/download/nightly/mc-companion-esp8266.bin) |
+| Repeater | [`mc-repeater-s3-merged.bin`](https://github.com/sleeply4cat/2glora/releases/download/nightly/mc-repeater-s3-merged.bin) | [`mc-repeater-s3-0x10000.bin`](https://github.com/sleeply4cat/2glora/releases/download/nightly/mc-repeater-s3-0x10000.bin) | [`mc-repeater-esp8266.bin`](https://github.com/sleeply4cat/2glora/releases/download/nightly/mc-repeater-esp8266.bin) |
+| KISS | [`mc-kiss-s3-merged.bin`](https://github.com/sleeply4cat/2glora/releases/download/nightly/mc-kiss-s3-merged.bin) | [`mc-kiss-s3-0x10000.bin`](https://github.com/sleeply4cat/2glora/releases/download/nightly/mc-kiss-s3-0x10000.bin) | [`mc-kiss-esp8266.bin`](https://github.com/sleeply4cat/2glora/releases/download/nightly/mc-kiss-esp8266.bin) |
 
 - **ESP8266** — Flash the image for your role at `0x0`.
 - **ESP32-S3, first installation** — Flash `-merged.bin` at `0x0`. This erases NVS. MeshCore Flasher uses the exact `-merged.bin` suffix to select the address.
