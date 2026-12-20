@@ -50,3 +50,21 @@ MeshCore defaults to 2447 MHz, 125 kHz, SF7 and CR 4/5. Supported bandwidths are
 ## Credits
 
 The [S3 radio component](core/esp32s3/components/espdr/) includes modified portions of h0m3us3r/eSpDR and jochenhammes/esp32-sdr-trx at revision `6de35a5138c8f6d7bf6af2b6c8dd0c99342e72f0`. See the original [notice](core/esp32s3/components/espdr/NOTICE) and [0BSD license](core/esp32s3/components/espdr/LICENSE). The optimized FFT incorporates [Espressif ESP-DSP](core/esp32s3/components/lora_modem/LICENSE.esp-dsp). The MeshCore port includes [MeshCore](meshcore/LICENSE-MeshCore.txt) patches and uses [Ed25519](meshcore/kiss/LICENSE-Ed25519.txt). Vendor PHY libraries are supplied by the build frameworks.
+
+## Source layout and checks
+
+- [core/lora](core/lora/) defines the shared packet interface, radio profiles and LoRa codec.
+- [core/esp32s3/components](core/esp32s3/components/) and [core/esp8266/modem/src](core/esp8266/modem/src/) implement the radio. The standalone SDK commands and ESP8266 relay commands live in [main](core/esp32s3/main/) and [relay](core/esp8266/modem/relay/).
+- [meshcore/upstream](meshcore/upstream) pins the upstream revision. The [patches](meshcore/patches/) apply to temporary copies. Board integration lives under [variants](meshcore/variants/).
+
+After bootstrap, run `tests/check.sh` with a host C/C++ compiler to verify airtime, apply the patches for both boards and run the upstream KISS tests before and after patching. To package all six roles after building them, use the same script as CI.
+
+```sh
+.venv/bin/python -m pip install esptool==5.7.0
+for board in s3 esp8266; do
+    for role in companion repeater kiss; do
+        meshcore/tools/images.sh "$board" "$role" build/images
+    done
+done
+meshcore/tools/images.sh verify build/images
+```

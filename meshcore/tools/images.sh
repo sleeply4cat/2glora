@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# images.sh {s3|esp8266} ROLE OUTPUT or images.sh verify OUTPUT
+set -euo pipefail
+port=$(cd "$(dirname "$0")/.." && pwd)
+if [[ $1 == verify ]]; then
+    cd "${2:?output directory required}"
+    images=()
+    for role in companion repeater kiss; do
+        images+=("mc-$role-esp8266.bin" "mc-$role-s3-merged.bin" "mc-$role-s3-0x10000.bin")
+        cmp -i 65536:0 "mc-$role-s3-merged.bin" "mc-$role-s3-0x10000.bin"
+    done
+    for image in "${images[@]}"; do
+        test -s "$image" || { echo "Missing $image" >&2; exit 1; }
+    done
+    files=(*.bin)
+    test "${#files[@]}" -eq "${#images[@]}" || { echo "Unexpected image" >&2; exit 1; }
+    sha256sum *.bin > SHA256SUMS
+    sha256sum -c SHA256SUMS
+    exit
+fi
+
+board=$1
+role=$2
+out=${3:?output directory required}
+case $role in companion|repeater|kiss) ;; *) exit 2 ;; esac
+mkdir -p "$out"
+image="$out/mc-$role-$board"
+case $board in
+    s3)
+        src="$port/.pio/build/mc-$role"
+        grep -qx '#define CONFIG_BOOTLOADER_LOG_LEVEL 0' "$src/bootloader/config/sdkconfig.h"
+        "${ESPTOOL_PYTHON:-$port/../.venv/bin/python}" -m esptool --chip esp32s3 merge-bin \
+            --flash-mode dio --flash-freq 40m --flash-size 4MB \
+            -o "$image-merged.bin" 0x0 "$src/bootloader.bin" \
+            0x8000 "$src/partitions.bin" 0x10000 "$src/firmware.bin"
+        cp "$src/firmware.bin" "$image-0x10000.bin"
+        cmp -i 65536:0 "$image-merged.bin" "$image-0x10000.bin"
+        ;;
+    esp8266)
+        target=mc-$role
+        if [[ $role == kiss ]]; then target=kiss-iq; fi
+        cp "$port/variants/2glora_8266/.pio/build/$target/firmware.bin" "$image.bin"
+        ;;
+    *) exit 2 ;;
+esac

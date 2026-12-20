@@ -11,6 +11,32 @@ permissions:
   contents: read
 
 jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan repository history for secrets
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o scanner.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz
+          echo '9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c  scanner.tar.gz' | sha256sum -c -
+          tar -xzf scanner.tar.gz gitleaks
+          ./gitleaks git --redact --log-opts=--all "$GITHUB_WORKSPACE"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Check PHY, airtime, upstream patches and KISS
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          git submodule update --init -- meshcore/upstream
+          tests/check.sh
+
   build:
     name: ${{ matrix.board }} / ${{ matrix.target }}
     runs-on: ubuntu-24.04
@@ -54,22 +80,14 @@ jobs:
           else
             .venv/bin/pio run -d "$PROJECT" -e "$TARGET"
           fi
-      - name: Package ESP32-S3 images
+      - name: Install ESP32-S3 image tools
         if: matrix.role && matrix.board == 's3'
-        shell: bash
-        run: |
-          src="$PROJECT/.pio/build/$TARGET"
-          grep -qx '#define CONFIG_BOOTLOADER_LOG_LEVEL 0' "$src/bootloader/config/sdkconfig.h"
-          .venv/bin/python -m pip install esptool==5.7.0
-          .venv/bin/python -m esptool --chip esp32s3 merge-bin \
-            --flash-mode dio --flash-freq 40m --flash-size 4MB \
-            -o "$IMAGE-merged.bin" 0x0 "$src/bootloader.bin" \
-            0x8000 "$src/partitions.bin" 0x10000 "$src/firmware.bin"
-          cp "$src/firmware.bin" "$IMAGE-0x10000.bin"
-          cmp -i 65536:0 "$IMAGE-merged.bin" "$IMAGE-0x10000.bin"
-      - name: Package ESP8266 image
-        if: matrix.role && matrix.board == 'esp8266'
-        run: cp "$PROJECT/.pio/build/$TARGET/firmware.bin" "$IMAGE.bin"
+        run: .venv/bin/python -m pip install esptool==5.7.0
+      - name: Package firmware
+        if: matrix.role
+        env:
+          ROLE: ${{ matrix.role }}
+        run: meshcore/tools/images.sh "$BOARD" "$ROLE" .
       - name: Record checksums
         if: matrix.role
         run: sha256sum *.bin | tee -a "$GITHUB_STEP_SUMMARY"
@@ -89,34 +107,24 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [checks, build]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     concurrency: publish-${{ github.ref }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: meshcore/tools
       - uses: actions/download-artifact@v8
         with:
           pattern: '*.bin'
           merge-multiple: true
           path: firmware
       - name: Verify images and generate checksums
-        working-directory: firmware
-        shell: bash
-        run: |
-          images=()
-          for role in companion repeater kiss; do
-            images+=("mc-$role-esp8266.bin" "mc-$role-s3-merged.bin" "mc-$role-s3-0x10000.bin")
-            cmp -i 65536:0 "mc-$role-s3-merged.bin" "mc-$role-s3-0x10000.bin"
-          done
-          for image in "${images[@]}"; do
-            test -s "$image"
-          done
-          files=(*.bin)
-          test "${#files[@]}" -eq "${#images[@]}"
-          sha256sum *.bin > SHA256SUMS
-          sha256sum -c SHA256SUMS
+        run: meshcore/tools/images.sh verify firmware
       - name: Publish firmware
         working-directory: firmware
         shell: bash

@@ -5,3 +5,4 @@ __pycache__/
 /meshcore/deps/
 /meshcore/sdkconfig.mc*
 /core/esp32s3/sdkconfig.esp32-s3*
+/build/
