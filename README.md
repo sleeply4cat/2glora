@@ -17,9 +17,9 @@ Download individual binaries from the [nightly prerelease](https://github.com/sl
 | KISS | `mc-kiss-s3-merged.bin` | `mc-kiss-esp8266.bin` |
 | Standalone | `esp32-s3-merged.bin` | `receiver-relay.bin` |
 
-Write full images at `0x0`. MeshCore Flasher uses the exact `-merged.bin` suffix to select this address on ESP32-S3. Keep the filename intact.
-
-**Full ESP32-S3 images overwrite NVS, including the KISS key.** To preserve NVS when updating with the same partition layout, use the matching `-0x10000.bin` application at `0x10000`.
+- **ESP8266** — Flash the image for your role at `0x0`.
+- **ESP32-S3, first installation** — Flash `-merged.bin` at `0x0`. This erases NVS. MeshCore Flasher uses the exact `-merged.bin` suffix to select the address.
+- **ESP32-S3, update** — If the partition layout is unchanged, flash the matching `-0x10000.bin` at `0x10000` without erasing flash to preserve settings and device identity.
 
 ## Build from a fresh clone
 

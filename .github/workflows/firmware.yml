@@ -127,9 +127,9 @@ jobs:
           cat > notes.md <<NOTES
           Built from [$GITHUB_SHA]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA).
 
-          ESP8266 and ESP32-S3 -merged.bin images start at 0x0.
-          **Full ESP32-S3 images overwrite NVS, including the KISS key.**
-          To preserve settings with the same partition layout, flash the matching -0x10000.bin at 0x10000.
+          - **ESP8266** — Flash the image for your role at \`0x0\`.
+          - **ESP32-S3, first installation** — Flash \`-merged.bin\` at \`0x0\`. This erases NVS. MeshCore Flasher uses the exact \`-merged.bin\` suffix to select the address.
+          - **ESP32-S3, update** — If the partition layout is unchanged, flash the matching \`-0x10000.bin\` at \`0x10000\` without erasing flash to preserve settings and device identity.
 
           [Firmware table and installation instructions]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/README.md#download-firmware)
           NOTES
