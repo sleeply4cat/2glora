@@ -87,3 +87,70 @@ jobs:
           path: ${{ matrix.image }}-0x10000.bin
           archive: false
           if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: publish-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '*.bin'
+          merge-multiple: true
+          path: firmware
+      - name: Verify images and generate checksums
+        working-directory: firmware
+        shell: bash
+        run: |
+          images=(mc-{companion,repeater,kiss}-esp8266.bin receiver-relay.bin)
+          for role in mc-companion mc-repeater mc-kiss-s3 esp32-s3; do
+            cmp -i 65536:0 "$role-merged.bin" "$role-0x10000.bin"
+            images+=("$role-merged.bin" "$role-0x10000.bin")
+          done
+          for image in "${images[@]}"; do
+            test -s "$image"
+          done
+          files=(*.bin)
+          test "${#files[@]}" -eq "${#images[@]}"
+          sha256sum *.bin > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish firmware
+        working-directory: firmware
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<NOTES
+          Built from [$GITHUB_SHA]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA).
+
+          ESP8266 and ESP32-S3 -merged.bin images start at 0x0.
+          **Full ESP32-S3 images overwrite NVS, including the KISS key.**
+          To preserve settings with the same partition layout, flash the matching -0x10000.bin at 0x10000.
+
+          [Firmware table and installation instructions]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/README.md#download-firmware)
+          NOTES
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes-file notes.md *.bin SHA256SUMS
+            exit 0
+          fi
+          [[ "$GITHUB_REF" == refs/heads/master ]]
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded master build"
+            exit 0
+          fi
+          title="Nightly (${GITHUB_SHA:0:8})"
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release upload nightly --clobber *.bin SHA256SUMS
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" \
+              -f sha="$GITHUB_SHA" -F force=true --silent
+            gh release edit nightly --title "$title" --notes-file notes.md --prerelease
+          else
+            gh release create nightly --target "$GITHUB_SHA" --prerelease \
+              --title "$title" --notes-file notes.md *.bin SHA256SUMS
+          fi

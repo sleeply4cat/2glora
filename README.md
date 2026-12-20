@@ -8,7 +8,7 @@ Interoperability is still experimental. In particular, reception from ESP8266 to
 
 ## Download firmware
 
-Download individual binaries from a successful [Firmware run](https://github.com/sleeply4cat/2glora/actions/workflows/firmware.yml). Each job summary includes SHA-256 checksums.
+Download individual binaries from the [nightly prerelease](https://github.com/sleeply4cat/2glora/releases/tag/nightly), updated after successful builds of `master`. Tags matching `v*` publish separate [versioned releases](https://github.com/sleeply4cat/2glora/releases). Each release includes `SHA256SUMS`. To verify a single download on Linux, save both files in the same directory and run `sha256sum --ignore-missing -c SHA256SUMS`.
 
 | Role | ESP32-S3 full image | ESP8266 full image |
 | --- | --- | --- |
