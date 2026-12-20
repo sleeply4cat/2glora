@@ -1,0 +1,580 @@
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -652,7 +652,6 @@
+ 
+     if (permissions & TELEM_PERM_BASE) { // only respond if base permission bit is set
+       telemetry.reset();
+-      telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+       // query other sensors -- target specific
+       sensors.querySensors(permissions, telemetry);
+ 
+@@ -972,7 +971,7 @@
+   _prefs.rx_delay_base = constrain(_prefs.rx_delay_base, 0, 20.0f);
+   _prefs.tx_delay_factor = constrain(_prefs.tx_delay_factor, 0, 2.0f);
+   _prefs.direct_tx_delay_factor = constrain(_prefs.direct_tx_delay_factor, 0, 2.0f);
+-  _prefs.airtime_factor = constrain(_prefs.airtime_factor, 0, 9.0f);
++  _prefs.airtime_factor = constrain(_prefs.airtime_factor, 0, 99.0f);
+   _prefs.freq = constrain(_prefs.freq, 150.0f, 2500.0f);
+   _prefs.bw = constrain(_prefs.bw, 7.8f, 500.0f);
+   _prefs.sf = constrain(_prefs.sf, 5, 12);
+@@ -991,8 +990,15 @@
+   addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
+   _store->loadChannels(this);
+ 
+-  radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+-  radio_driver.setTxPower(_prefs.tx_power_dbm);
++  if (!radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr)) {
++    _prefs.freq = LORA_FREQ;
++    _prefs.bw = LORA_BW;
++    _prefs.sf = LORA_SF;
++    _prefs.cr = LORA_CR;
++  }
++  _prefs.tx_power_dbm = radio_driver.getTxPower();
++  _prefs.agc_reset_interval = 0;
++  _prefs.rx_boosted_gain = false;
+   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
+ 
+   board.attachDynamicPrefs(_prefs.getCustom());
+@@ -1042,6 +1048,25 @@
+ }
+ 
+ void MyMesh::handleCmdFrame(size_t len) {
++  cmd_frame[len] = 0;
++  size_t minimum = 1;
++  switch (cmd_frame[0]) {
++    case CMD_REMOVE_CONTACT:
++    case CMD_SHARE_CONTACT:
++    case CMD_GET_CONTACT_BY_KEY: minimum = 1 + PUB_KEY_SIZE; break;
++    case CMD_ADD_UPDATE_CONTACT: minimum = 1 + PUB_KEY_SIZE + 3 + MAX_PATH_SIZE + 32 + 4; break;
++    case CMD_SET_TUNING_PARAMS: minimum = 9; break;
++    case CMD_SET_OTHER_PARAMS:
++    case CMD_SET_AUTOADD_CONFIG: minimum = 2; break;
++    case CMD_REBOOT: minimum = 7; break;
++    case CMD_FACTORY_RESET: minimum = 6; break;
++    case CMD_SET_DEVICE_PIN: writeErrFrame(ERR_CODE_UNSUPPORTED_CMD); return;
++  }
++  if (len < minimum || (cmd_frame[0] == CMD_ADD_UPDATE_CONTACT && cmd_frame[35] != OUT_PATH_UNKNOWN &&
++                        !mesh::Packet::isValidPathLen(cmd_frame[35]))) {
++    writeErrFrame(ERR_CODE_ILLEGAL_ARG);
++    return;
++  }
+   if (cmd_frame[0] == CMD_DEVICE_QUERY && len >= 2) { // sent when app establishes connection
+     app_target_ver = cmd_frame[1];                    // which version of protocol does app understand
+ 
+@@ -1073,7 +1098,7 @@
+     int i = 0;
+     out_frame[i++] = RESP_CODE_SELF_INFO;
+     out_frame[i++] = ADV_TYPE_CHAT; // what this node Advert identifies as (maybe node's pronouns too?? :-)
+-    out_frame[i++] = _prefs.tx_power_dbm;
++    out_frame[i++] = radio_driver.getTxPower();
+     out_frame[i++] = MAX_LORA_TX_POWER;
+     memcpy(&out_frame[i], self_id.pub_key, PUB_KEY_SIZE);
+     i += PUB_KEY_SIZE;
+@@ -1091,7 +1116,7 @@
+                      (_prefs.telemetry_mode_base); // v5+
+     out_frame[i++] = _prefs.manual_add_contacts;
+ 
+-    uint32_t freq = _prefs.freq * 1000;
++    uint32_t freq = static_cast<uint32_t>(_prefs.freq * 1000.0 + 0.5);
+     memcpy(&out_frame[i], &freq, 4);
+     i += 4;
+     uint32_t bw = _prefs.bw * 1000;
+@@ -1205,9 +1230,17 @@
+     // parse provided path if not flood
+     uint8_t path[MAX_PATH_SIZE];
+     if (path_len != OUT_PATH_UNKNOWN) {
++      if (i + (path_len & 63) * ((path_len >> 6) + 1) + 2 > len) {
++        writeErrFrame(ERR_CODE_ILLEGAL_ARG);
++        return;
++      }
+       i += mesh::Packet::writePath(path, &cmd_frame[i], path_len);
+     }
+ 
++    if ((size_t)i + 2 > len) {
++      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
++      return;
++    }
+     uint16_t data_type = ((uint16_t)cmd_frame[i]) | (((uint16_t)cmd_frame[i + 1]) << 8);
+     i += 2;
+     const uint8_t *payload = &cmd_frame[i];
+@@ -1326,7 +1359,7 @@
+       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+       writeOKFrame();
+     } else {
+-      ContactInfo contact;
++      ContactInfo contact{};
+       updateContactFromFrame(contact, last_mod, cmd_frame, len);
+       contact.lastmod = last_mod;
+       contact.sync_since = 0;
+@@ -1413,6 +1446,10 @@
+       _serial->writeFrame(out_frame, 1);
+     }
+   } else if (cmd_frame[0] == CMD_SET_RADIO_PARAMS) {
++    if (len < 11) {
++      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
++      return;
++    }
+     int i = 1;
+     uint32_t freq;
+     memcpy(&freq, &cmd_frame[i], 4);
+@@ -1429,8 +1466,8 @@
+ 
+     if (repeat && !isValidClientRepeatFreq(freq)) {
+       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+-    } else if (freq >= 150000 && freq <= 2500000 && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7000 &&
+-        bw <= 500000) {
++    } else if (freq >= TX_MIN_HZ / 1000u && freq <= TX_MAX_HZ / 1000u &&
++        radio_driver.setParams(freq / 1000.0f, bw / 1000.0f, sf, cr)) {
+       _prefs.sf = sf;
+       _prefs.cr = cr;
+       _prefs.freq = (float)freq / 1000.0;
+@@ -1438,7 +1475,6 @@
+       _prefs.setRepeatEn(repeat != 0);
+       savePrefs();
+ 
+-      radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+       MESH_DEBUG_PRINTLN("OK: CMD_SET_RADIO_PARAMS: f=%d, bw=%d, sf=%d, cr=%d", freq, bw, (uint32_t)sf,
+                          (uint32_t)cr);
+ 
+@@ -1449,13 +1485,12 @@
+       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+     }
+   } else if (cmd_frame[0] == CMD_SET_RADIO_TX_POWER) {
+-    int8_t power = (int8_t)cmd_frame[1];
+-    if (power < -9 || power > MAX_LORA_TX_POWER) {
++    if (len != 2 || !tx_power::valid((int8_t)cmd_frame[1])) {
+       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+-    } else {
+-      _prefs.tx_power_dbm = power;
+-      savePrefs();
+-      radio_driver.setTxPower(_prefs.tx_power_dbm);
++    } else if (!radio_driver.setTxPower((int8_t)cmd_frame[1])) {
++      writeErrFrame(ERR_CODE_FILE_IO_ERROR);
++    } else {
++      _prefs.tx_power_dbm = radio_driver.getTxPower();
+       writeOKFrame();
+     }
+   } else if (cmd_frame[0] == CMD_SET_TUNING_PARAMS) {
+@@ -1465,18 +1500,26 @@
+     i += 4;
+     memcpy(&af, &cmd_frame[i], 4);
+     i += 4;
++    if (rx > 20000 || af > 99000) {
++      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
++      return;
++    }
+     _prefs.rx_delay_base = ((float)rx) / 1000.0f;
+     _prefs.airtime_factor = ((float)af) / 1000.0f;
+     savePrefs();
+     writeOKFrame();
+   } else if (cmd_frame[0] == CMD_GET_TUNING_PARAMS) {
+-    uint32_t rx = _prefs.rx_delay_base * 1000, af = _prefs.airtime_factor * 1000;
++    uint32_t rx = lroundf(_prefs.rx_delay_base * 1000), af = lroundf(_prefs.airtime_factor * 1000);
+     int i = 0;
+     out_frame[i++] = RESP_CODE_TUNING_PARAMS;
+     memcpy(&out_frame[i], &rx, 4); i += 4;
+     memcpy(&out_frame[i], &af, 4); i += 4;
+     _serial->writeFrame(out_frame, i);
+   } else if (cmd_frame[0] == CMD_SET_OTHER_PARAMS) {
++    if (len >= 5 && cmd_frame[4] > 1) {
++      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
++      return;
++    }
+     _prefs.manual_add_contacts = cmd_frame[1];
+     if (len >= 3) {
+       _prefs.telemetry_mode_base = cmd_frame[2] & 0x03; // v5+
+@@ -1690,7 +1733,6 @@
+     }
+   } else if (cmd_frame[0] == CMD_SEND_TELEMETRY_REQ && len == 4) {  // 'self' telemetry request
+     telemetry.reset();
+-    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+     float temperature = board.getMCUTemperature();
+     if(!isnan(temperature)) { // Supported boards with built-in temperature sensor. ESP32-C3 may return NAN
+       telemetry.addTemperature(TELEM_CHANNEL_SELF, temperature); // Built-in MCU Temperature
+@@ -1747,7 +1789,7 @@
+       int i = 0;
+       out_frame[i++] = RESP_CODE_CHANNEL_INFO;
+       out_frame[i++] = channel_idx;
+-      strcpy((char *)&out_frame[i], channel.name);
++      StrHelper::strzcpy((char *)&out_frame[i], channel.name, 32);
+       i += 32;
+       memcpy(&out_frame[i], channel.channel.secret, 16);
+       i += 16; // NOTE: only 128-bit supported
+@@ -1954,10 +1996,6 @@
+       writeErrFrame(ERR_CODE_ILLEGAL_ARG); // invalid stats sub-type
+     }
+   } else if (cmd_frame[0] == CMD_FACTORY_RESET && memcmp(&cmd_frame[1], "reset", 5) == 0) {
+-    if (_serial) {
+-      MESH_DEBUG_PRINTLN("Factory reset: disabling serial interface to prevent reconnects (BLE/WiFi)");
+-      _serial->disable(); // Phone app disconnects before we can send OK frame so it's safe here
+-    }
+     bool success = _store->formatFileSystem();
+     if (success) {
+       writeOKFrame();
+@@ -1981,7 +2019,7 @@
+     if (len >= 1+31+16) {
+       int n = strlen((char *) &cmd_frame[1]);
+       if (n > 0 && n < 31) {
+-        strcpy(_prefs.default_scope_name, (char *) &cmd_frame[1]);
++        StrHelper::strzcpy(_prefs.default_scope_name, (char *)&cmd_frame[1], 31);
+         memcpy(_prefs.default_scope_key, &cmd_frame[1+31], 16);
+         savePrefs();
+         writeOKFrame();
+@@ -2567,7 +2605,13 @@
+ void MyMesh::checkSerialInterface() {
+   size_t len = _serial->checkRecvFrame(cmd_frame);
+   if (len > 0) {
+-    handleCmdFrame(len);
++    const unsigned long start = millis();
++    for (unsigned n = 0; ; ++n) {
++      handleCmdFrame(len);
++      if (n == 15 || millis() - start >= 2 || _serial->isWriteBusy()) break;
++      len = _serial->checkRecvFrame(cmd_frame);
++      if (!len) break;
++    }
+   } else if (_iter_started              // check if our ContactsIterator is 'running'
+              && !_serial->isWriteBusy() // don't spam the Serial Interface too quickly!
+   ) {
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -322,7 +322,6 @@
+     uint8_t perm_mask = ~(payload[1]); // NEW: first reserved byte (of 4), is now inverse mask to apply to permissions
+ 
+     telemetry.reset();
+-    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+ 
+     // query other sensors -- target specific
+     if ((sender->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST) {
+@@ -1113,8 +1112,16 @@
+   }
+ #endif
+ 
+-  radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+-  radio_driver.setTxPower(_prefs.tx_power_dbm);
++  if (!radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr)) {
++    _prefs.freq = LORA_FREQ;
++    _prefs.bw = LORA_BW;
++    _prefs.sf = LORA_SF;
++    _prefs.cr = LORA_CR;
++  }
++  _prefs.tx_power_dbm = radio_driver.getTxPower();
++  _prefs.agc_reset_interval = 0;
++  _prefs.rx_boosted_gain = false;
++  _prefs.powersaving_enabled = 0;
+ 
+   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
+   MESH_DEBUG_PRINTLN("RX Boosted Gain Mode: %s",
+@@ -1332,6 +1339,7 @@
+ }
+ 
+ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
++  if (!*command && !region_load_active) return;
+   if (region_load_active) {
+     if (StrHelper::isBlank(command)) {  // empty/blank line, signal to terminate 'load' operation
+       region_map = temp_map;  // copy over the temp instance as new current map
+@@ -1458,7 +1466,6 @@
+   uint32_t curr = getRTCClock()->getCurrentTime();
+   if (curr >= last_read_time + SENSOR_READ_INTERVAL_SECS) {
+     telemetry.reset();
+-    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+     // query other sensors -- target specific
+     sensors.querySensors(0xFF, telemetry);  // allow all telemetry permissions
+   	// This MCU temperature will be overridden by external sensors (if any)
+--- a/src/Dispatcher.cpp
++++ b/src/Dispatcher.cpp
+@@ -126,13 +126,6 @@
+       return;  // can't do any more radio activity until send is complete or timed out
+     }
+ 
+-    // going back into receive mode now...
+-    next_agc_reset_time = futureMillis(getAGCResetInterval());
+-  }
+-
+-  if (getAGCResetInterval() > 0 && millisHasNowPassed(next_agc_reset_time)) {
+-    _radio->resetAGC();
+-    next_agc_reset_time = futureMillis(getAGCResetInterval());
+   }
+ 
+   // check inbound (delayed) queue
+@@ -149,7 +142,9 @@
+ bool Dispatcher::tryParsePacket(Packet* pkt, const uint8_t* raw, int len) {
+   int i = 0;
+ 
++  if (len < 2) return false;
+   pkt->header = raw[i++];
++  if (pkt->hasTransportCodes() && len < 6) return false;
+   if (pkt->getPayloadVer() > PAYLOAD_VER_1) {
+     MESH_DEBUG_PRINTLN("%s Dispatcher::checkRecv(): unsupported packet version", getLogDateTime());
+     return false;
+--- a/src/Packet.cpp
++++ b/src/Packet.cpp
+@@ -64,7 +64,9 @@
+ 
+ bool Packet::readFrom(const uint8_t src[], uint8_t len) {
+   uint8_t i = 0;
++  if (len < 2) return false;
+   header = src[i++];
++  if (hasTransportCodes() && len < 6) return false;
+   if (hasTransportCodes()) {
+     memcpy(&transport_codes[0], &src[i], 2); i += 2;
+     memcpy(&transport_codes[1], &src[i], 2); i += 2;
+@@ -75,6 +77,7 @@
+   if (!isValidPathLen(path_len)) return false;   // bad encoding
+ 
+   uint8_t bl = getPathByteLen();
++  if (i + bl >= len) return false;
+   memcpy(path, &src[i], bl); i += bl;
+ 
+   if (i >= len) return false;   // bad encoding
+--- a/src/helpers/CommonCLI.cpp
++++ b/src/helpers/CommonCLI.cpp
+@@ -1,4 +1,5 @@
+ #include <Arduino.h>
++#include <target.h>
+ #include "CommonCLI.h"
+ #include "TxtDataHelpers.h"
+ #include "AdvertDataHelpers.h"
+@@ -108,7 +109,7 @@
+     _prefs->rx_delay_base = constrain(_prefs->rx_delay_base, 0, 20.0f);
+     _prefs->tx_delay_factor = constrain(_prefs->tx_delay_factor, 0, 2.0f);
+     _prefs->direct_tx_delay_factor = constrain(_prefs->direct_tx_delay_factor, 0, 2.0f);
+-    _prefs->airtime_factor = constrain(_prefs->airtime_factor, 0, 9.0f);
++    _prefs->airtime_factor = constrain(_prefs->airtime_factor, 0, 99.0f);
+     _prefs->freq = constrain(_prefs->freq, 150.0f, 2500.0f);
+     _prefs->bw = constrain(_prefs->bw, 7.8f, 500.0f);
+     _prefs->sf = constrain(_prefs->sf, 5, 12);
+@@ -252,17 +253,24 @@
+         strcpy(reply, "ERR: bad pubkey");
+       }
+     } else if (memcmp(command, "tempradio ", 10) == 0) {
++      if (strlen(command + 10) >= sizeof(tmp)) {
++        strcpy(reply, "Error, invalid params");
++        return;
++      }
+       strcpy(tmp, &command[10]);
++      if (std::count(tmp, tmp + strlen(tmp), ',') != 4) {
++        strcpy(reply, "Error, invalid params");
++        return;
++      }
+       const char *parts[5];
+       int num = mesh::Utils::parseTextParts(tmp, parts, 5);
+-      float freq  = num > 0 ? strtof(parts[0], nullptr) : 0.0f;
+-      float bw    = num > 1 ? strtof(parts[1], nullptr) : 0.0f;
+-      uint8_t sf  = num > 2 ? atoi(parts[2]) : 0;
+-      uint8_t cr  = num > 3 ? atoi(parts[3]) : 0;
+-      int temp_timeout_mins  = num > 4 ? atoi(parts[4]) : 0;
+-      if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f && temp_timeout_mins > 0) {
++      float freq, bw;
++      uint8_t sf, cr;
++      char *end = nullptr;
++      long temp_timeout_mins = num == 5 ? strtol(parts[4], &end, 10) : 0;
++      if (num == 5 && *end == 0 && temp_timeout_mins > 0 && temp_timeout_mins <= 1440 && radio_driver.parseParams(parts, freq, bw, sf, cr)) {
+         _callbacks->applyTempRadioParams(freq, bw, sf, cr, temp_timeout_mins);
+-        sprintf(reply, "OK - temp params for %d mins", temp_timeout_mins);
++        sprintf(reply, "OK - temp params for %ld mins", temp_timeout_mins);
+       } else {
+         strcpy(reply, "Error, invalid params");
+       }
+@@ -314,6 +322,10 @@
+         strcpy(reply, "null");
+       }
+     } else if (memcmp(command, "sensor set ", 11) == 0) {
++      if (strlen(command + 11) >= sizeof(tmp)) {
++        strcpy(reply, "Error, invalid params");
++        return;
++      }
+       strcpy(tmp, &command[11]);
+       const char *parts[2];
+       int num = mesh::Utils::parseTextParts(tmp, parts, 2, ' ');
+@@ -601,10 +613,6 @@
+       savePrefs();
+       strcpy(reply, "OK");
+     }
+-  } else if (sender_timestamp == 0 && memcmp(config, "freq ", 5) == 0) {
+-    _prefs->freq = atof(&config[5]);
+-    savePrefs();
+-    strcpy(reply, "OK - reboot to apply");
+ #ifdef WITH_BRIDGE
+   } else if (memcmp(config, "bridge.enabled ", 15) == 0) {
+     _prefs->bridge_enabled = memcmp(&config[15], "on", 2) == 0;
+--- a/src/helpers/CommonRadioPrefs.cpp
++++ b/src/helpers/CommonRadioPrefs.cpp
+@@ -46,22 +46,26 @@
+ 
+ bool CommonRadioPrefs::handleCommand(const char* command, uint32_t sender_timestamp, char* reply) {
+   if (strcmp(command, "get radio") == 0) {
+-    char freq[16], bw[16];
+-    strcpy(freq, StrHelper::ftoa(getFreq()));
+-    strcpy(bw, StrHelper::ftoa3(getBandwidth()));
+-    sprintf(reply, "> %s,%s,%d,%d", freq, bw, (uint32_t)getSpreadFactor(), (uint32_t)getCodingRate());
++    sprintf(reply, "> %.3f,%.3f,%u,%u", getFreq(), getBandwidth(),
++            (unsigned)getSpreadFactor(), (unsigned)getCodingRate());
+     return true;
+   }
+   if (memcmp(command, "set radio ", 10) == 0) {
+     char tmp[132];
++    if (strlen(command + 10) >= sizeof(tmp)) {
++      strcpy(reply, "Error, invalid radio params");
++      return true;
++    }
+     strcpy(tmp, &command[10]);
++    if (std::count(tmp, tmp + strlen(tmp), ',') != 3) {
++      strcpy(reply, "Error, invalid radio params");
++      return true;
++    }
+     const char *parts[4];
+     int num = mesh::Utils::parseTextParts(tmp, parts, 4);
+-    float freq  = num > 0 ? strtof(parts[0], nullptr) : 0.0f;
+-    float bw    = num > 1 ? strtof(parts[1], nullptr) : 0.0f;
+-    uint8_t sf  = num > 2 ? atoi(parts[2]) : 0;
+-    uint8_t cr  = num > 3 ? atoi(parts[3]) : 0;
+-    if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f) {
++    float freq, bw;
++    uint8_t sf, cr;
++    if (num == 4 && radio_driver.parseParams(parts, freq, bw, sf, cr)) {
+       setSpreadFactor(sf);
+       setCodingRate(cr);
+       setFreq(freq);
+@@ -74,7 +78,18 @@
+   }
+ 
+   if (strcmp(command, "get freq") == 0) {
+-    sprintf(reply, "> %s", StrHelper::ftoa(getFreq()));
++    sprintf(reply, "> %.3f", getFreq());
++    return true;
++  }
++
++  if (!strncmp(command, "set freq ", 9) && sender_timestamp == 0) {
++    float value;
++    if (!radio_driver.parseFrequency(command + 9, value)) {
++      strcpy(reply, "Error, invalid frequency");
++    } else {
++      setFreq(value);
++      strcpy(reply, "OK - reboot to apply");
++    }
+     return true;
+   }
+ 
+@@ -85,7 +100,7 @@
+   if (memcmp(command, "set af ", 7) == 0) {
+     char* end;
+     float af = strtof(&command[7], &end);
+-    if (end == &command[7] || !looksLikeANumber(&command[7]) || af < 0 || af > 9) {
++    if (end == &command[7] || *end || !looksLikeANumber(&command[7]) || af < 0 || af > 9) {
+       strcpy(reply, "ERROR: af must be 0-9");
+     } else {
+       setAirtimeFactor(af);
+@@ -102,7 +117,12 @@
+     return true;
+   }
+   if (memcmp(command, "set dutycycle ", 14) == 0) {
+-    float dc = atof(&command[14]);
++    char *end;
++    float dc = strtof(command + 14, &end);
++    if (end == command + 14 || *end) {
++      strcpy(reply, "Error, invalid duty cycle");
++      return true;
++    }
+     if (!looksLikeANumber(&command[14]) || dc < 1 || dc > 100) {
+       strcpy(reply, "ERROR: dutycycle must be 1-100");
+     } else {
+@@ -120,7 +140,14 @@
+     return true;
+   }
+   if (memcmp(command, "set int.thresh ", 15) == 0) {
+-    setIntThresh(atoi(&command[15]));
++    char *end;
++    long db = strtol(command + 15, &end, 10);
++    if (end == command + 15 || *end || db < 0 || db > 255) {
++      strcpy(reply, "Error: threshold 0..255 dB");
++      return true;
++    }
++    setIntThresh(db);
++    radio_driver.triggerNoiseFloorCalibrate(db);
+     strcpy(reply, "OK");
+     return true;
+   }
+@@ -130,7 +157,12 @@
+     return true;
+   }
+   if (memcmp(command, "set cad ", 8) == 0) {
+-    setCadEnabled(memcmp(&command[8], "on", 2) == 0);
++    if (strcmp(command + 8, "on") && strcmp(command + 8, "off")) {
++      strcpy(reply, "Error: use on or off");
++      return true;
++    }
++    setCadEnabled(!strcmp(command + 8, "on"));
++    radio_driver.setCADEnabled(isCadEnabled());
+     strcpy(reply, "OK");
+     return true;
+   }
+@@ -140,9 +172,8 @@
+     return true;
+   }
+   if (memcmp(command, "set radio.rxgain ", 17) == 0) {
+-    bool enabled = memcmp(&command[17], "on", 2) == 0;
+-    setRxGain(enabled);
+-    if (radio_driver.setRxBoostedGainMode(enabled)) {
++    if (!strcmp(command + 17, "off") && radio_driver.setRxBoostedGainMode(false)) {
++      setRxGain(false);
+       strcpy(reply, "OK");
+     } else {
+       strcpy(reply, "Error: unsupported");
+@@ -151,13 +182,19 @@
+   }
+ 
+   if (memcmp(command, "get tx", 6) == 0 && (command[6] == 0 || command[6] == ' ')) {
+-    sprintf(reply, "> %d", (int32_t) getTxPower());
++    sprintf(reply, "> %d", radio_driver.getTxPower());
+     return true;
+   }
+   if (memcmp(command, "set tx ", 7) == 0) {
+-    setTxPower(atoi(&command[7]));
+-    radio_driver.setTxPower(getTxPower());
+-    strcpy(reply, "OK");
++    char *end;
++    const long dbm = strtol(command + 7, &end, 10);
++    if (end == command + 7 || *end || !tx_power::valid(dbm)) {
++      strcpy(reply, "Error: TX -5..20 dBm");
++    } else if (!radio_driver.setTxPower(dbm)) {
++      strcpy(reply, "Error: cannot save TX power");
++    } else {
++      strcpy(reply, "OK");
++    }
+     return true;
+   }
+ 
+@@ -181,10 +218,7 @@
+     return true;
+   }
+   if (memcmp(command, "set agc.reset.interval ", 23) == 0) {
+-    int secs = atoi(&command[23]);
+-    secs = constrain(secs, 0, 255 * 4);
+-    setAgcResetInt((uint16_t) secs);
+-    sprintf(reply, "OK - interval rounded to %d", (uint32_t) getAgcResetInt());
++    strcpy(reply, "Error: AGC managed by modem");
+     return true;
+   }
+ 
+@@ -194,7 +228,7 @@
+   }
+   if (memcmp(command, "set path.hash.mode ", 19) == 0) {
+     const char* config = command + 19;
+-    uint8_t mode = atoi(config);
++    unsigned mode = strlen(config) == 1 ? unsigned(*config - '0') : 3;
+     if (mode < 3) {
+       setHashMode(mode);
+       strcpy(reply, "OK");
+@@ -209,7 +243,11 @@
+     return true;
+   }
+   if (memcmp(command, "set multi.acks ", 15) == 0) {
+-    setMultiAcks(atoi(&command[15]));
++    if (strcmp(command + 15, "0") && strcmp(command + 15, "1")) {
++      strcpy(reply, "Error, must be 0 or 1");
++      return true;
++    }
++    setMultiAcks(command[15] - '0');
+     strcpy(reply, "OK");
+     return true;
+   }

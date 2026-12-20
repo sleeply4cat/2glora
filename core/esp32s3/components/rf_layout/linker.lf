@@ -1,0 +1,99 @@
+# Where the code of this project lives. Flash is the default for everything; only what runs
+# during a capture goes to RAM. Grammar of ESP-IDF 5.5's ldgen (tools/ldgen/ldgen/fragments.py):
+# a [sections] fragment names input sections, a [scheme] maps section fragments to targets, a
+# [mapping] attaches a scheme to whole objects of one archive; the first matching entry wins.
+#
+#   espdr_core1        .core1_text — the vendor marks its core-1 code with it, our modem puts its
+#                      idle code (LORA_IDLE_CODE) there.
+#   espdr_hot          the whole object in RAM: code and read-only data (a cache miss at the
+#                      start of a run costs what the 56 us bank-switch window does not have).
+#   espdr_core1_flash  only .core1_text to flash; everything else keeps the default (flash).
+#
+# One idle-marked function of the modem is not idle: lora_demod_put_core1() runs on core 1
+# during a capture, so lora_demod goes to RAM whole, with three really idle functions of it.
+
+[sections:espdr_core1]
+entries:
+    .core1_text+
+
+[scheme:espdr_hot]
+entries:
+    text -> iram0_text
+    rodata -> dram0_data
+    espdr_core1 -> iram0_text
+
+[sections:lora_app]
+entries:
+    .lora_app+
+
+[scheme:lora_demod_split]
+entries:
+    text -> iram0_text
+    rodata -> dram0_data
+    espdr_core1 -> iram0_text
+    lora_app -> flash_text
+
+[scheme:espdr_core1_flash]
+entries:
+    espdr_core1 -> flash_text
+
+# The vendor firmware: capture.c, stream.c and dsp.c run during a capture; main.c, radio.c,
+# the port files and the rest keep the default (flash), IRAM_ATTR functions included.
+[mapping:espdr_hot]
+archive: libespdr.a
+entries:
+    capture (espdr_hot)
+    stream (espdr_hot)
+    dsp (espdr_hot)
+
+# The decimator's copy for core 1.
+[mapping:espdr_dsp1]
+archive: libespdr_dsp1.a
+entries:
+    * (espdr_hot)
+
+# The vendor's memset/memcpy/memmove, called from the capture loops.
+[mapping:espdr_libc_hot]
+archive: libespdr_libc.a
+entries:
+    libc (espdr_hot)
+
+# Our LoRa modem: the demodulator's paths in RAM, everything else in flash.
+[mapping:lora_modem]
+archive: liblora_modem.a
+entries:
+    lora_demod (lora_demod_split)
+    lora_agc (espdr_hot)
+    lora_dsp (espdr_hot)
+    lora_fft128_aes3 (espdr_hot)
+    lora_phy (espdr_hot)
+    * (espdr_core1_flash)
+
+# The libm functions the demodulator calls while a capture runs (tools/check_image.py lists
+# them): logf, sqrtf, atan2f, floorf, fabsf and what they call on their normal path. In RAM,
+# as in the RAM image. Their error paths may still reach newlib in flash: a domain error, which
+# the arguments of the demodulator do not produce.
+# The platform of the receive AGC: lora_agc_apply() runs in the demodulator's feed.
+[mapping:espdr_agc]
+archive: libespdr.a
+entries:
+    rfsdk_agc (espdr_hot)
+
+[mapping:libm_hot]
+archive: libm.a
+entries:
+    libm_a-wf_atan2 (noflash)
+    libm_a-ef_atan2 (noflash)
+    libm_a-sf_atan (noflash)
+    libm_a-wf_log (noflash)
+    libm_a-ef_log (noflash)
+    libm_a-wf_sqrt (noflash)
+    libm_a-sf_floor (noflash)
+    libm_a-sf_fabs (noflash)
+    libm_a-sf_finite (noflash)
+    libm_a-math_errf (noflash)
+
+[mapping:libgcc_hot]
+archive: libgcc.a
+entries:
+    _sqrtf (noflash)

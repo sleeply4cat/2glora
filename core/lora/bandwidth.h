@@ -1,0 +1,4 @@
+#pragma once
+#define NBLORA_BW_NARROW 62500u
+#define NBLORA_BW_DEFAULT 125000u
+#define NBLORA_BW_WIDE 203125u

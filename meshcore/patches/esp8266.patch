@@ -1,0 +1,376 @@
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -513,7 +513,7 @@
+ File MyMesh::openAppend(const char *fname) {
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   return _fs->open(fname, FILE_O_WRITE);
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   return _fs->open(fname, "a");
+ #else
+   return _fs->open(fname, "a", true);
+@@ -995,7 +995,7 @@
+ 
+ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondClock &ms, mesh::RNG &rng,
+                mesh::RTCClock &rtc, mesh::MeshTables &tables)
+-    : mesh::Mesh(radio, ms, rng, rtc, *new StaticPoolPacketManager(32), tables),
++    : mesh::Mesh(radio, ms, rng, rtc, *new StaticPoolPacketManager(6), tables),
+       region_map(key_store), temp_map(key_store),
+       _cli(board, rtc, sensors, region_map, acl, &_prefs, this),
+       telemetry(MAX_PACKET_PAYLOAD - 4),
+@@ -1163,7 +1163,7 @@
+ bool MyMesh::formatFileSystem() {
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   return InternalFS.format();
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   return LittleFS.format();
+ #elif defined(ESP32)
+   return SPIFFS.format();
+@@ -1203,7 +1203,7 @@
+ }
+ 
+ void MyMesh::dumpLogFile() {
+-#if defined(RP2040_PLATFORM)
++#if defined(ESP8266)
+   File f = _fs->open(PACKET_LOG_FILE, "r");
+ #else
+   File f = _fs->open(PACKET_LOG_FILE);
+@@ -1324,7 +1324,7 @@
+   IdentityStore store(*_fs, "");
+ #elif defined(ESP32)
+   IdentityStore store(*_fs, "/identity");
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   IdentityStore store(*_fs, "/identity");
+ #else
+ #error "need to define saveIdentity()"
+--- a/examples/simple_repeater/MyMesh.h
++++ b/examples/simple_repeater/MyMesh.h
+@@ -7,7 +7,7 @@
+ 
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   #include <InternalFileSystem.h>
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   #include <LittleFS.h>
+ #elif defined(ESP32)
+   #include <SPIFFS.h>
+--- a/src/helpers/ClientACL.cpp
++++ b/src/helpers/ClientACL.cpp
+@@ -4,7 +4,7 @@
+   #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+     _fs->remove(filename);
+     return _fs->open(filename, FILE_O_WRITE);
+-  #elif defined(RP2040_PLATFORM)
++  #elif defined(ESP8266)
+     return _fs->open(filename, "w");
+   #else
+     return _fs->open(filename, "w", true);
+@@ -15,7 +15,7 @@
+   _fs = fs;
+   num_clients = 0;
+   if (_fs->exists("/s_contacts")) {
+-  #if defined(RP2040_PLATFORM)
++  #if defined(ESP8266)
+     File file = _fs->open("/s_contacts", "r");
+   #else
+     File file = _fs->open("/s_contacts");
+--- a/src/helpers/CommonCLI.cpp
++++ b/src/helpers/CommonCLI.cpp
+@@ -30,7 +30,7 @@
+ 
+ void CommonCLI::loadPrefs(FILESYSTEM* fs) {
+   if (fs->exists("/prefs.json")) {
+-#if defined(RP2040_PLATFORM)
++#if defined(ESP8266)
+     File file = fs->open("/prefs.json", "r");
+ #else
+     File file = fs->open("/prefs.json");
+@@ -48,7 +48,7 @@
+ }
+ 
+ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {  // Legacy prefs loader
+-#if defined(RP2040_PLATFORM)
++#if defined(ESP8266)
+   File file = fs->open(filename, "r");
+ #else
+   File file = fs->open(filename);
+@@ -145,7 +145,7 @@
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   fs->remove("/prefs.json");
+   File file = fs->open("/prefs.json", FILE_O_WRITE);
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   File file = fs->open("/prefs.json", "w");
+ #else
+   File file = fs->open("/prefs.json", "w", true);
+--- a/src/helpers/IdentityStore.cpp
++++ b/src/helpers/IdentityStore.cpp
+@@ -5,7 +5,7 @@
+   char filename[40];
+   sprintf(filename, "%s/%s.id", _dir, name);
+   if (_fs->exists(filename)) {
+-#if defined(RP2040_PLATFORM)
++#if defined(ESP8266)
+     File file = _fs->open(filename, "r");
+ #else
+     File file = _fs->open(filename);
+@@ -23,7 +23,7 @@
+   char filename[40];
+   sprintf(filename, "%s/%s.id", _dir, name);
+   if (_fs->exists(filename)) {
+-#if defined(RP2040_PLATFORM)
++#if defined(ESP8266)
+     File file = _fs->open(filename, "r");
+ #else
+     File file = _fs->open(filename);
+@@ -49,7 +49,7 @@
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   _fs->remove(filename);
+   File file = _fs->open(filename, FILE_O_WRITE);
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   File file = _fs->open(filename, "w");
+ #else
+   File file = _fs->open(filename, "w", true);
+@@ -71,7 +71,7 @@
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   _fs->remove(filename);
+   File file = _fs->open(filename, FILE_O_WRITE);
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   File file = _fs->open(filename, "w");
+ #else
+   File file = _fs->open(filename, "w", true);
+--- a/src/helpers/IdentityStore.h
++++ b/src/helpers/IdentityStore.h
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-#if defined(ESP32) || defined(RP2040_PLATFORM)
++#if defined(ESP32) || defined(ESP8266)
+   #include <FS.h>
+   #define FILESYSTEM  fs::FS
+ #elif defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+--- a/src/helpers/RegionMap.cpp
++++ b/src/helpers/RegionMap.cpp
+@@ -62,7 +62,7 @@
+   #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+     _fs->remove(filename);
+     return _fs->open(filename, FILE_O_WRITE);
+-  #elif defined(RP2040_PLATFORM)
++  #elif defined(ESP8266)
+     return _fs->open(filename, "w");
+   #else
+     return _fs->open(filename, "w", true);
+@@ -71,7 +71,7 @@
+ 
+ bool RegionMap::load(FILESYSTEM* _fs, const char* path) {
+   if (_fs->exists(path ? path : "/regions2")) {
+-  #if defined(RP2040_PLATFORM)
++  #if defined(ESP8266)
+     File file = _fs->open(path ? path : "/regions2", "r");
+   #else
+     File file = _fs->open(path ? path : "/regions2");
+--- a/examples/companion_radio/DataStore.cpp
++++ b/examples/companion_radio/DataStore.cpp
+@@ -10,10 +10,10 @@
+ DataStore::DataStore(FILESYSTEM& fs, mesh::RTCClock& clock) : _fs(&fs), _fsExtra(nullptr), _clock(&clock),
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+     identity_store(fs, "")
+-#elif defined(RP2040_PLATFORM)
+-    identity_store(fs, "/identity")
+-#else
+-    identity_store(fs, "/identity")
++#elif defined(ESP8266)
++    identity_store(fs, "/companion")
++#else
++    identity_store(fs, "/companion")
+ #endif
+ {
+ }
+@@ -22,10 +22,10 @@
+ DataStore::DataStore(FILESYSTEM& fs, FILESYSTEM& fsExtra, mesh::RTCClock& clock) : _fs(&fs), _fsExtra(&fsExtra), _clock(&clock),
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+     identity_store(fs, "")
+-#elif defined(RP2040_PLATFORM)
+-    identity_store(fs, "/identity")
+-#else
+-    identity_store(fs, "/identity")
++#elif defined(ESP8266)
++    identity_store(fs, "/companion")
++#else
++    identity_store(fs, "/companion")
+ #endif
+ {
+ }
+@@ -35,7 +35,7 @@
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   fs->remove(filename);
+   return fs->open(filename, FILE_O_WRITE);
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   return fs->open(filename, "w");
+ #else
+   return fs->open(filename, "w", true);
+@@ -47,7 +47,7 @@
+ #endif
+ 
+ void DataStore::begin() {
+-#if defined(RP2040_PLATFORM)
++#if defined(ESP8266)
+   identity_store.begin();
+ #endif
+ 
+@@ -66,7 +66,7 @@
+ #if defined(ESP32)
+   #include <SPIFFS.h>
+   #include <nvs_flash.h>
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   #include <LittleFS.h>
+ #elif defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   #if defined(QSPIFLASH)
+@@ -103,7 +103,7 @@
+ uint32_t DataStore::getStorageUsedKb() const {
+ #if defined(ESP32)
+   return SPIFFS.usedBytes() / 1024;
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   FSInfo info;
+   info.usedBytes = 0;
+   _fs->info(info);
+@@ -121,7 +121,7 @@
+ uint32_t DataStore::getStorageTotalKb() const {
+ #if defined(ESP32)
+   return SPIFFS.totalBytes() / 1024;
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   FSInfo info;
+   info.totalBytes = 0;
+   _fs->info(info);
+@@ -138,7 +138,7 @@
+ File DataStore::openRead(const char* filename) {
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   return _fs->open(filename, FILE_O_READ);
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   return _fs->open(filename, "r");
+ #else
+   return _fs->open(filename, "r", false);
+@@ -148,7 +148,7 @@
+ File DataStore::openRead(FILESYSTEM* fs, const char* filename) {
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   return fs->open(filename, FILE_O_READ);
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   return fs->open(filename, "r");
+ #else
+   return fs->open(filename, "r", false);
+@@ -170,7 +170,7 @@
+   } else {
+     return _fs->format() && _fsExtra->format();
+   }
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+   return LittleFS.format();
+ #elif defined(ESP32)
+   bool fs_success = ((fs::SPIFFSFS *)_fs)->format();
+@@ -190,8 +190,8 @@
+ }
+ 
+ void DataStore::loadPrefs(NodePrefs& prefs) {
+-  if (_fs->exists("/prefs.json")) {
+-    File file = openRead(_fs, "/prefs.json");
++  if (_fs->exists("/companion.json")) {
++    File file = openRead(_fs, "/companion.json");
+     if (file) {
+       prefs.loadSerial(file);   // new Serial prefs
+       file.close();
+@@ -247,7 +247,7 @@
+ }
+ 
+ bool DataStore::savePrefs(NodePrefs& _prefs) {
+-  File file = openWrite(_fs, "/prefs.json");
++  File file = openWrite(_fs, "/companion.json");
+   if (file) {
+     bool success = _prefs.saveSerial(file);
+     file.close();
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -884,7 +884,7 @@
+ void MyMesh::onSendTimeout() {}
+ 
+ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store)
+-    : BaseChatMesh(radio, *new ArduinoMillis(), rng, rtc, *new StaticPoolPacketManager(16), tables),
++    : BaseChatMesh(radio, *new ArduinoMillis(), rng, rtc, *new StaticPoolPacketManager(6), tables),
+       _serial(NULL), telemetry(MAX_PACKET_PAYLOAD - 4), _store(&store), _listener(NULL), _iter(0) {
+   _iter_started = false;
+   _cli_rescue = false;
+@@ -1812,30 +1812,39 @@
+       writeErrFrame(ERR_CODE_NOT_FOUND); // bad channel_idx
+     }
+   } else if (cmd_frame[0] == CMD_SIGN_START) {
++    sign_data = signatureStart(MAX_SIGN_DATA_LEN);
++    if (!sign_data) { writeErrFrame(ERR_CODE_FILE_IO_ERROR); return; }
+     out_frame[0] = RESP_CODE_SIGN_START;
+     out_frame[1] = 0; // reserved
+     uint32_t len = MAX_SIGN_DATA_LEN;
+     memcpy(&out_frame[2], &len, 4);
+     _serial->writeFrame(out_frame, 6);
+ 
+-    if (sign_data) {
+-      free(sign_data);
+-    }
+-    sign_data = (uint8_t *)malloc(MAX_SIGN_DATA_LEN);
+     sign_data_len = 0;
+   } else if (cmd_frame[0] == CMD_SIGN_DATA && len > 1) {
+     if (sign_data == NULL || sign_data_len + (len - 1) > MAX_SIGN_DATA_LEN) {
+       writeErrFrame(sign_data == NULL ? ERR_CODE_BAD_STATE : ERR_CODE_TABLE_FULL); // error: too long
+     } else {
+-      memcpy(&sign_data[sign_data_len], &cmd_frame[1], len - 1);
++      if (!signatureAppend(&cmd_frame[1], len - 1)) {
++        signatureClose();
++        sign_data = NULL;
++        writeErrFrame(ERR_CODE_FILE_IO_ERROR);
++        return;
++      }
+       sign_data_len += (len - 1);
+       writeOKFrame();
+     }
+   } else if (cmd_frame[0] == CMD_SIGN_FINISH) {
+     if (sign_data) {
++      if (!signatureRead(sign_data_len)) {
++        signatureClose();
++        sign_data = NULL;
++        writeErrFrame(ERR_CODE_FILE_IO_ERROR);
++        return;
++      }
+       self_id.sign(&out_frame[1], sign_data, sign_data_len);
+ 
+-      free(sign_data); // don't need sign_data now
++      signatureClose(); // don't need sign_data now
+       sign_data = NULL;
+ 
+       out_frame[0] = RESP_CODE_SIGNATURE;
+@@ -2642,7 +2651,7 @@
+     checkCLIRescueCmd();
+   } else {
+     checkSerialInterface();
+-#if defined(ENABLE_WIFI_INTERFACE) && defined(RP2040_PLATFORM) && !defined(ENABLE_USB_INTERFACE)
++#if defined(ENABLE_WIFI_INTERFACE) && defined(ESP8266) && !defined(ENABLE_USB_INTERFACE)
+     // RP2040 WiFi builds are headless and have no way into the rescue CLI (that needs a
+     // display + long-press), so serve config commands on the otherwise unused USB serial
+     checkCLIRescueCmd();
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -16,7 +16,7 @@
+ 
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+ #include <InternalFileSystem.h>
+-#elif defined(RP2040_PLATFORM)
++#elif defined(ESP8266)
+ #include <LittleFS.h>
+ #elif defined(ESP32)
+ #include <SPIFFS.h>

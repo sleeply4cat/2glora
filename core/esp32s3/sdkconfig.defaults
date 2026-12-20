@@ -1,0 +1,24 @@
+# 2glora on the standard SDK. Only what differs from the ESP-IDF defaults; see docs/SDK_PORT_2026-12-09.md.
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# Conservative for the first image that is loaded from flash (the board's flash chip was never characterised).
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# The ADC dump engine keeps the BBPLL on while the USB-Serial/JTAG is used (the vendor's radio.c relies on it).
+CONFIG_ESP_PHY_ENABLE_USB=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_FREERTOS_HZ=1000
+CONFIG_LOG_DEFAULT_LEVEL_NONE=y
+# The USB-Serial/JTAG peripheral belongs to the IQ protocol, polled by the vendor's code register by register.
+# The IDF console goes to UART0 and no USB-Serial/JTAG driver is installed.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# A capture run keeps the interrupts of core 0 masked for seconds (ROM data is replaced by samples in bank 3).
+# CONFIG_ESP_INT_WDT is not set
+# CONFIG_ESP_TASK_WDT_EN is not set
+# Core 1 runs the vendor's bare-metal loop, started as in the RAM image; FreeRTOS manages core 0 only.
+CONFIG_FREERTOS_UNICORE=y
+# Leave the chip halted on a panic instead of rebooting: the state stays inspectable on the bench.
+CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y

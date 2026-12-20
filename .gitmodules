@@ -1,0 +1,3 @@
+[submodule "meshcore/upstream"]
+	path = meshcore/upstream
+	url = https://github.com/meshcore-dev/MeshCore.git
