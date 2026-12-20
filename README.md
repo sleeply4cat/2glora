@@ -15,7 +15,6 @@ Download individual binaries from the [nightly prerelease](https://github.com/sl
 | Companion | `mc-companion-merged.bin` | `mc-companion-esp8266.bin` |
 | Repeater | `mc-repeater-merged.bin` | `mc-repeater-esp8266.bin` |
 | KISS | `mc-kiss-s3-merged.bin` | `mc-kiss-esp8266.bin` |
-| Standalone | `esp32-s3-merged.bin` | `receiver-relay.bin` |
 
 - **ESP8266** — Flash the image for your role at `0x0`.
 - **ESP32-S3, first installation** — Flash `-merged.bin` at `0x0`. This erases NVS. MeshCore Flasher uses the exact `-merged.bin` suffix to select the address.
@@ -35,7 +34,7 @@ meshcore/pio.sh run -e mc-companion -e mc-repeater -e mc-kiss
 
 The bootstrap script initializes the pinned MeshCore submodule and installs Crypto 0.4.0. Patches are applied to build copies. To restore the pinned upstream version after updating the parent checkout, run `git submodule update --init -- meshcore/upstream` with a clean submodule.
 
-For the standalone S3 SDK firmware or the ESP8266 relay, use these commands after installing PlatformIO. These targets do not require MeshCore.
+CI also checks two development targets without publishing them. The ESP32-S3 SDK firmware uses its own command protocol and partition layout. The ESP8266 relay forwards raw packets under serial control. Neither runs MeshCore.
 
 ```sh
 core/esp32s3/pio.sh run -e esp32-s3
