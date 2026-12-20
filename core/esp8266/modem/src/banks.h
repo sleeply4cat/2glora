@@ -161,8 +161,8 @@ struct Banks {
       pump.corr += pump.cpu() - startCorr;
       ++pump.windows;
 #endif
-#ifdef MC_ROLE
-      // MeshCore sends 32 upchirps. Defer expensive sync searches while
+#ifdef RX_KISS
+      // All packet roles send 32 upchirps. Defer expensive sync searches while
       // the expected sync position still contains repeated upchirps.
       if (hits >= 2 && !enhanced && correlated(scan + 5 * lag)) {
         scan += lag;

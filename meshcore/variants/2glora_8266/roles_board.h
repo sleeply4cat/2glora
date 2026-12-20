@@ -103,12 +103,7 @@ bool GloraRadio::isReceiving() {
       relativePower(receiverGain.current) > noiseFloor.power * powf(10.f, threshold / 10.f));
 }
 uint32_t GloraRadio::getEstAirtimeFor(int size) {
-  unsigned sf = settings.sf;
-  unsigned header = sf == 6 ? 6 : sf - 2;
-  unsigned blocks = (9 + 2 * size - header + sf - 1) / sf;
-  unsigned quarters = (sf == 6 ? 89 : 81) + 4 * (24 + blocks * settings.cr);
-  unsigned divisor = 4 * settings.bandwidth;
-  return ((quarters << sf) * 1000u + divisor - 1) / divisor;
+  return glora_airtime_ms(settings.sf, settings.cr, settings.bandwidth, size);
 }
 bool GloraRadio::startSendRaw(const uint8_t *bytes, int n) {
   uint32_t stats;

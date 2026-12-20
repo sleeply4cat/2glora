@@ -1,5 +1,6 @@
 #pragma once
 #include <initializer_list>
+#include "clock_tracking.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -87,7 +88,7 @@ struct Mini {
     // The payload FFT samples once per chip. Its CFO aliases modulo BW.
     // The other half-chip sample distinguishes the two possible carriers:
     // adding one bandwidth reverses the predicted half-chip phase.
-    if (bandwidthRatio < 1024) {
+    if (narrowBand) {
       int score = 0;
       const auto *ring = reinterpret_cast<const uint8_t *>(samples);
       for (int j = 0; j < 2 * N; j += 2) {
@@ -104,6 +105,11 @@ struct Mini {
       if (score < 0) carrierFine += carrierFine < 0 ? 128 * N : -128 * N;
     }
 #endif
+#endif
+#if defined(RX_KISS) && defined(ESP8266)
+    clock = {-timing * 512, 0, 0};
+    if (circular && pump.written <= unsigned(at) + RX_RING_SIZE)
+      seedClock(at, (up + 64) >> 7);
 #endif
     if (parse(at, ref) || retryCfo(at, ref + 1))
       return true;
@@ -148,7 +154,53 @@ struct Mini {
   int finePeak = 0, carrierFine = 0, timing = 0, rotation = 0;
   int cachedRotation = 0, cachedSize = 0;
   bool payloadWindow = false;
-  int residual = 0, tracking = 0;
+  PayloadClock clock{};
+  // Project a short section of the original ring onto the winning FFT
+  // bin using the same derotated chirp. No second FFT or IQ copy.
+  HOT int project(int pos, int bin, int start) {
+    const auto *ring = reinterpret_cast<const uint8_t *>(samples);
+    int re = 0, im = 0;
+    for (int i = start; i < start + N / 8; i += (N == 256 ? 2 : 1)) {
+      service();
+      unsigned v = ring[(pos + 2 * i) & (RX_RING_SIZE - 1)];
+      int x = tables->val[v & 15], y = tables->val[v >> 4];
+      IQ r = bins[256 + i];
+      int a = (x * r.x - y * r.y) >> 14, b = (x * r.y + y * r.x) >> 14;
+      int k = (-4 * i * bin) & (4 * N - 1);
+      int co = sine[(k + N) & (4 * N - 1)] >> 8, si = sine[k] >> 8;
+      re += (a * co - b * si) >> 8;
+      im += (a * si + b * co) >> 8;
+    }
+    return re || im ? PayloadClock::angle(re, im) : 65536;
+  }
+  // The synchronizer anchors the last eight upchirps. As on S3, fit
+  // the drift of their two halves separately from carrier acceleration.
+  HOT void seedClock(int at, int bin) {
+    int band[7], advance[6], previous = 0;
+    for (int i = 0; i < 7; ++i) {
+      int pos = at + (i + 1) * 2 * N;
+      int a = project(pos, bin, N / 8);
+      int b = project(pos, bin, 5 * N / 8);
+      if (a == 65536 || b == 65536) return;
+      band[i] = PayloadClock::wrap(b - a);
+      int centre = a + band[i] / 2;
+      if (i) advance[i - 1] = PayloadClock::wrap(centre - previous);
+      previous = centre;
+    }
+    service();
+    clock.seed(band, advance, N, service);
+  }
+  HOT void trackClock(int pos, int bin, int shift) {
+    int split = N - bin;
+    if (split < 3 * N / 16 || split > 13 * N / 16) return;
+    bool early = split < N / 2;
+    int start = split - (early ? 3 : 7) * N / 16;
+    int a = project(pos, bin, start);
+    int b = project(pos, bin, start + N / 4);
+    int c = project(pos, bin, start + N / 2);
+    if (a != 65536 && b != 65536 && c != 65536)
+      clock.observe(a, b, c, early, shift, N);
+  }
   uint32_t signalSum = 0, noiseSum = 0;
   HOT void prepareChirp() {
     int phase = 15;
@@ -258,6 +310,7 @@ struct Mini {
     return posmax;
   }
   HOT bool parse(int begin, int cfo) {
+    // Sync locates the last eight upchirps, even on a longer preamble.
     int off = begin + 2 * LORA_LEAD_CHIPS_SF(8, sf, N);
 #ifdef RX_KISS
     auto &peaks = tables->peaks;
@@ -266,12 +319,6 @@ struct Mini {
     uint8_t nib[150];
 #endif
     int used = 0, len = 0, cr = 4, k = 0;
-#if defined(RX_KISS) && defined(ESP8266)
-    if (!cached) tracking = residual = 0;
-    // Recover the crystal error from residual CFO plus the applied PLL trim.
-    // sampleSlip is in half-bins. Keep the per-symbol loop in 32-bit arithmetic.
-    int clockQ25 = pllCorrection - (carrierFine / 64) * bandwidthRatio / (2 * N);
-#endif
     while (!used || used < 9 + 2 * len) {
       int rows = used ? sf : LORA_HEADER_ROWS(sf);
       uint8_t cw[8] = {};
@@ -281,9 +328,7 @@ struct Mini {
           return false;
         if (k == cached) {
 #if defined(RX_KISS) && defined(ESP8266)
-          int drift = clockQ25 * (off - begin - 8 * N);
-          int correction = (drift >> 19) - timing;
-          int shift = (correction + 32) >> 6;
+          int shift = (clock.position + 16384) >> 15;
           int position = off + shift;
           if (circular && !stale) {
             while (pump.written < unsigned(position + 2 * N + 1)) {
@@ -294,17 +339,13 @@ struct Mini {
             if (U0S & 255) drainHostFifo();
             size = pump.written;
           }
-          rotation = carrierFine + tracking;
+          rotation = carrierFine + ((clock.carrier + 2048) >> 12) * 8;
           payloadWindow = true;
           int peak = tone(position);
           payloadWindow = false;
           rotation = 0;
-          if (sf == 8 && (cached & 7) == 7) {
-            tracking += residual / 24;
-            if (tracking < -192) tracking = -192;
-            if (tracking > 192) tracking = 192;
-            residual = 0;
-          }
+          if (peak >= 0 && (cached & 3) == 0) trackClock(position, peak / 2, shift);
+          clock.position += clock.rate;
           peaks[cached++] = peak < 0 ? peak : (peak - sampleSlip) & (2 * N - 1);
 #else
           peaks[cached++] = tone(off);

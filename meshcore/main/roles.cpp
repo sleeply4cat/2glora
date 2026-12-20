@@ -33,7 +33,7 @@ static bool poll_capture()
 
 static void accept(const uint8_t *payload, unsigned length, const glora_signal *signal)
 {
-    radio_driver.accept(payload, length, *signal);
+    if (signal) radio_driver.accept(payload, length, *signal);
 }
 
 #if !MC_COMPANION

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 if(MC_ROLE STREQUAL "kiss")
-    add_compile_definitions(MC_KISS=1 GLORA_PREAMBLE=8 GLORA_REPORT_CRC_ERRORS=1)
+    add_compile_definitions(MC_KISS=1)
 endif()
 set(GLORA_PACKET_RADIO ON)
 set(GLORA_STANDARD_PHY ON)

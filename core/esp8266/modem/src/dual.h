@@ -1,8 +1,7 @@
 #pragma once
 #ifdef RX_KISS
 #define RX_RING_SIZE 16384u
-// Q25 ratios for the ADC clock estimate. Tuning the LO does not change CCOUNT.
-static int bandwidthRatio, pllCorrection;
+static bool narrowBand;
 #ifdef MC_ROLE
 static uint8_t hostBytes[384];
 #else

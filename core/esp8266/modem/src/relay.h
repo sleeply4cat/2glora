@@ -1,4 +1,5 @@
 #pragma once
+#include "../../../lora/radio_profile.h"
 extern "C" {
 #include "../../../lora/lora_enc.h"
 }
@@ -31,8 +32,8 @@ static bool relaySend(unsigned sf, unsigned split, const uint8_t *payload = rela
                                      tx.symbols, sizeof tx.symbols);
   if (!n || n > sizeof tx.symbols)
     return false;
-#ifdef MC_ROLE
-  unsigned k = 32;
+#ifdef RX_KISS
+  unsigned k = GLORA_PREAMBLE;
 #else
   unsigned k = 8;
 #endif

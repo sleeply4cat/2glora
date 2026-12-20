@@ -31,7 +31,7 @@ Images are written under the corresponding project's `.pio/build/<environment>/`
 
 ## Radio profiles
 
-MeshCore defaults to 2447 MHz, 125 kHz, SF7 and CR 4/5. Supported bandwidths are 62.5, 125 and 203.125 kHz, with SF6–8 and CR 4/5–4/8. KISS uses an eight-symbol preamble. Companion and Repeater use 32 symbols. Nominal power settings are model dependent. Use USB Serial/JTAG on ESP32-S3 and 115200 baud on ESP8266.
+MeshCore defaults to 2447 MHz, 125 kHz, SF7 and CR 4/5. Supported bandwidths are 62.5, 125 and 203.125 kHz, with SF6–8 and CR 4/5–4/8. KISS, Companion and Repeater use the same 32-symbol preamble. The modem tracks carrier offset and sampling clock drift separately within each packet and keeps the configured center frequency. Nominal power settings are model dependent. Use USB Serial/JTAG on ESP32-S3 and 115200 baud on ESP8266.
 
 ## Credits
 

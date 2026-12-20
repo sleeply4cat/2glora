@@ -88,10 +88,6 @@ template <int M> inline __attribute__((always_inline)) int fastTone(int pos, boo
   if (rotation || payloadWindow) {
     signalSum += best >> 9;
     noiseSum += energy - (best >> 9);
-    if (M == 256 && payloadWindow) {
-      int error = diff / int((best >> 6) + 1);
-      residual += error < -48 ? -48 : error > 48 ? 48 : error;
-    }
     return 2 * peak;
   }
   unsigned scale = (best >> 6) + 1;

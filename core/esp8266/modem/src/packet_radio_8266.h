@@ -35,19 +35,12 @@ void glora_reset_stats() {
 static uint8_t scale = 32;
 static unsigned acquisitionMode = 0;
 
-static int listenOffset;
-static uint32_t searchSince;
-
-// libphy's signed offset is in 1/1024 MHz. Account for LO rounding in the
-// sample clock estimate, including any temporary acquisition offset.
-static void tunePll(uint32_t centre, int shift) {
-  int64_t hz = int64_t(centre) + shift;
+static void tunePll(uint32_t centre) {
+  int64_t hz = centre;
   int mhz = (hz + 500000) / 1000000;
   int offset = (hz - int64_t(mhz) * 1000000) * 1024;
   int fraction = (offset + (offset < 0 ? -500000 : 500000)) / 1000000;
   set_rf_freq_offset(1, mhz, fraction);
-  int64_t programmed = int64_t(mhz) * 1000000 + fraction * 1000000 / 1024;
-  pllCorrection = ((centre - programmed) * (1LL << 25)) / centre;
   delayMicroseconds(500);
 }
 
@@ -64,9 +57,7 @@ bool glora_configure(const glora_config *config, int32_t offset) {
     int khz = config->hz / 1000;
     int channel = std::clamp(1 + (khz - 2412000 + 2500) / 5000, 1, 11);
     if (wifi_get_channel() != channel && !wifi_set_channel(channel)) return false;
-    listenOffset = 0;
-    searchSince = millis();
-    tunePll(config->hz, listenOffset);
+    tunePll(config->hz);
     resetGain();
     lastBusy = 0;
   }
@@ -77,7 +68,7 @@ bool glora_configure(const glora_config *config, int32_t offset) {
     kissBandwidth = config->bandwidth;
     resetGain();
   }
-  bandwidthRatio = (uint64_t(config->bandwidth) << 25) / config->hz;
+  narrowBand = config->bandwidth == NBLORA_BW_NARROW;
   settings = *config;
   scale = roundf(32 * powf(10, settings.power / 20.f));
   wifiUp = true;
@@ -90,10 +81,7 @@ unsigned glora_send(const glora_config *config, const uint8_t *data, unsigned le
   if (!data || !length || length > 255 || !stats || !config) return GLORA_INVALID;
   if (config != &settings && !glora_configure(config, 0)) return GLORA_INVALID;
   *stats = 0;
-  // The search offset belongs to RX only. Always transmit at the configured centre.
-  if (listenOffset) tunePll(settings.hz, 0);
   bool sent = relaySend(settings.sf, 0, data, length, settings.cr - 4, scale);
-  if (listenOffset) tunePll(settings.hz, listenOffset);
   return sent ? GLORA_OK : GLORA_FAILED;
 }
 
@@ -102,29 +90,12 @@ unsigned glora_poll(unsigned window) {
   if (stopRequested && stopRequested()) return 0;
   if (!window) window = 6000;
   if (!Serial.available()) {
-#ifdef KISS_IQ_TX
-    if (kissBandwidth == 62500 && (!observedAt || millis() - observedAt >= 60000)) {
-      // Search both sides of the passband for independent oscillators.
-      // Dwell longer than the longest SF8 packet, even with CR 4/8.
-      constexpr unsigned dwell = 2600;
-      if (millis() - searchSince >= dwell) {
-        listenOffset = listenOffset == 0 ? -int(kissBandwidth / 2) :
-                       listenOffset < 0 ? int(kissBandwidth / 2) : 0;
-        tunePll(settings.hz, listenOffset);
-        searchSince = millis();
-      }
-      window = std::min(window, dwell);
-    }
-#endif
     relayLimit = uint64_t(window) * 2 * kissBandwidth / 1000;
     relayPacket.len = 0;
     streamBanks(kissBandwidth == 62500 ? 1280 : kissBandwidth == 125000 ? 640 : 394, 0, 64, settings.sf, true, acquisitionMode);
     updateFloor(channelActive || relayPacket.len);
     if (channelActive) lastBusy = millis();
     if (relayPacket.len) {
-#ifdef KISS_IQ_TX
-      observedHz += listenOffset;
-#endif
       lastBusy = millis();
       ++totals.decoded;
       glora_signal signal{};

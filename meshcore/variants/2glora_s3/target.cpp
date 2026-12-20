@@ -102,8 +102,7 @@ int GloraRadio::recvRaw(uint8_t *bytes, int size)
 uint32_t GloraRadio::getEstAirtimeFor(int length)
 {
     const iq_profile phy{profile.sf, profile.bandwidth, profile.cr};
-    const unsigned samples = iq_frame_samples(&phy, length);
-    return (samples + (IQ_RATE / 1000) - 1) / (IQ_RATE / 1000);
+    return iq_airtime_ms(&phy, length);
 }
 
 bool GloraRadio::startSendRaw(const uint8_t *bytes, int length)

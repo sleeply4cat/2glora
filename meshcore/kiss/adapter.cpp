@@ -1,4 +1,7 @@
 #include "modem.h"
+#ifdef ESP_PLATFORM
+#include "iq_frame.h"
+#endif
 #include <KissModem.h>
 #include <ed_25519.h>
 #include <new>
@@ -58,12 +61,12 @@ public:
     int getNoiseFloor() const override { return io->level ? io->level(true) : -128; }
     float packetScore(float, int) override { return 0; }
     uint32_t getEstAirtimeFor(int size) override {
-        unsigned sf = active.sf;
-        unsigned header = sf == 6 ? 6 : sf - 2;
-        unsigned blocks = (9 + 2 * size - header + sf - 1) / sf;
-        unsigned quarters = (sf == 6 ? 89 : 81) + 4 * blocks * active.cr;
-        uint32_t divisor = 4 * active.bandwidth;
-        return ((quarters << sf) * 1000u + divisor - 1) / divisor;
+#ifdef ESP_PLATFORM
+        const iq_profile phy{active.sf, active.bandwidth, active.cr};
+        return iq_airtime_ms(&phy, size);
+#else
+        return glora_airtime_ms(active.sf, active.cr, active.bandwidth, size);
+#endif
     }
     bool startSendRaw(const uint8_t *p, int len) override {
         status = -1;

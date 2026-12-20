@@ -33,19 +33,15 @@ static void receive_packet(const lora_result *packet, unsigned slot)
 {
     (void)slot;
     if (!packet_receiver) return;
-#ifdef GLORA_REPORT_CRC_ERRORS
     if (!(packet->flags & LORA_RESULT_CRC_OK)) {
         packet_receiver(NULL, 0, NULL);
         return;
     }
-#endif
-    if (packet->flags & LORA_RESULT_CRC_OK) {
-        const struct glora_signal signal = {
-            packet->cfo_hz, packet->snr_db_q2, packet->quality_q4,
-            lora_demod_window_power(1), lora_demod_history_scale_percent(), lora_agc_stat(LORA_AGC_STAT_GAIN), -128
-        };
-        packet_receiver(packet->payload, packet->len, &signal);
-    }
+    const struct glora_signal signal = {
+        packet->cfo_hz, packet->snr_db_q2, packet->quality_q4,
+        lora_demod_window_power(1), lora_demod_history_scale_percent(), lora_agc_stat(LORA_AGC_STAT_GAIN), -128
+    };
+    packet_receiver(packet->payload, packet->len, &signal);
 }
 
 static bool (*stop_requested)(void);

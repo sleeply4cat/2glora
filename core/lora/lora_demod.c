@@ -3406,8 +3406,17 @@ static void track_payload_clock(const int8_t *samples, unsigned bin, float corre
     if (fabsf(tone) >= 0.49f)
         return;
     float error = tone + rx->clock_rot - correction;
-    rx->tone_adjust += 0.24f * error;
-    rx->tone_rate = clock_limit(rx->tone_rate + 0.012f * error, 0.034f);
+    /* SF6 has only eight samples per projection. On the outer carrier
+     * branch their noisy phase estimates can drive the loop off a long
+     * packet. Reduce loop gains there, retaining independent estimates
+     * of the tone and sampling clock. symoff is the selected FFT bin. */
+    int outer_sf6 = 0;
+#if defined(ESPDR_STANDARD_PHY) && defined(LORA_RX_CFO_BRANCH)
+    outer_sf6 = RX_SF == 6 && bandwidth_hz == NBLORA_BW_DEFAULT &&
+                rx->symoff > RX_N / 4u && rx->symoff < 3u * RX_N / 4u;
+#endif
+    rx->tone_adjust += (outer_sf6 ? 0.12f : 0.24f) * error;
+    rx->tone_rate = clock_limit(rx->tone_rate + (outer_sf6 ? 0.002f : 0.012f) * error, 0.034f);
 
     if (wrap >= block + 2u * guard && wrap <= RX_N - block - 2u * guard) {
         unsigned other = left ? RX_N - guard - block : guard;
@@ -3416,8 +3425,9 @@ static void track_payload_clock(const int8_t *samples, unsigned bin, float corre
             int distance = (int)other - (int)first;
             float jump = lora_wrapf(phase_difference(ar, ai, re, im) - tone * ((float)distance / RX_N), 1.0f);
             float error = left ? jump : -jump;
-            rx->timing_adjust += 0.21f * error;
-            float rate = rx->clock_delay + rx->timing_rate + CLOCK_TIMING_GAIN * error;
+            rx->timing_adjust += (outer_sf6 ? 0.10f : 0.21f) * error;
+            float gain = outer_sf6 ? 0.25f * CLOCK_TIMING_GAIN : CLOCK_TIMING_GAIN;
+            float rate = rx->clock_delay + rx->timing_rate + gain * error;
             rx->timing_rate = clock_limit(rate, CLOCK_RANGE) - rx->clock_delay;
             TRACE("loop sym %u: tone %+.3f rate %+.4f | jump %+.3f timing %+.3f chips, rate %+.4f\n",
                   rx->sym_i, tone, rx->tone_rate, error, rx->timing_adjust, rx->timing_rate);
@@ -4401,7 +4411,11 @@ static RX_APP_CODE int sfd_step(void)
     /* Near BW/4 the carrier can wrap by half a band. On a strong
      * preamble, measure the sign of the half-chip phase advance over
      * up to three chirps. Keep the narrow-band fallback elsewhere. */
-    int edge = rx->snr_db >= 0.0f && fabsf(rx->fc) > RX_N * 0.185f;
+    /* The folded magnitude falls again beyond BW/4. At 125 kHz a
+     * 42 kHz offset appears as -20.5 kHz. Check the branch out to
+     * 0.38 BW while leaving the other capture rates unchanged. */
+    float branch_min = bandwidth_hz == NBLORA_BW_DEFAULT ? 0.12f : 0.185f;
+    int edge = rx->snr_db >= 0.0f && fabsf(rx->fc) > RX_N * branch_min;
     if ((edge || (bandwidth_hz == NBLORA_BW_NARROW && fabsf(rx->fc) > RX_N * 0.10f)) &&
         rx->lead >= 3u && ring_holds(rx->t_grid + RX_N)) {
         int re = 0, im = 0;

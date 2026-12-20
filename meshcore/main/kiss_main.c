@@ -37,7 +37,6 @@ static struct glora_signal signals[2];
 static unsigned head, tail, errors;
 static int32_t last_cfo;
 static bool cfo_valid;
-static int32_t rx_trim, next_trim;
 static uint32_t last_frame;
 static int16_t temperature;
 static bool cooling;
@@ -100,7 +99,6 @@ static bool configure(const kiss_radio *config)
     if (profile.hz != config->hz || profile.bandwidth != config->bandwidth) {
         retune = true;
         cfo_valid = false;
-        next_trim = 0;
     }
     profile = *config;
     return true;
@@ -182,16 +180,7 @@ static bool poll_modem(void)
     if (index != __atomic_load_n(&head, __ATOMIC_ACQUIRE)) {
         lora_result *frame = &incoming[index % 2];
         int snr = frame->snr_db_q2;
-        int32_t measured = frame->cfo_hz + rx_trim;
-        if (cfo_valid && abs(measured - last_cfo) < 2000) {
-            int32_t limit = profile.bandwidth / 6;
-            int32_t trim = measured / 2;
-            if (trim > limit) trim = limit;
-            if (trim < -limit) trim = -limit;
-            if (abs(trim - rx_trim) > 4000 && profile.hz + trim >= TX_MIN_HZ &&
-                profile.hz + trim <= TX_MAX_HZ) next_trim = trim;
-        }
-        last_cfo = measured;
+        last_cfo = frame->cfo_hz;
         last_frame = milliseconds();
         cfo_valid = true;
         kiss_received(frame->payload, frame->len, snr < -128 ? -128 : snr > 127 ? 127 : snr, kiss_packet_level(&signals[index % 2]));
@@ -204,11 +193,7 @@ static bool poll_modem(void)
     }
     kiss_tick();
     uint32_t ms = milliseconds();
-    if (cfo_valid && ms - last_frame > 60000) {
-        next_trim = 0;
-        cfo_valid = false;
-    }
-    if (next_trim != rx_trim && !busy() && !kiss_pending()) retune = true;
+    if (cfo_valid && ms - last_frame > 60000) cfo_valid = false;
     uint32_t elapsed = ms - sampled_at;
     if (elapsed >= 2000) poll_temperature();
     return packet || retune || restarting || temperature >= STOP_TENTHS || temperature == INT16_MIN;
@@ -216,9 +201,8 @@ static bool poll_modem(void)
 
 static bool tune(void)
 {
-    rx_trim = next_trim;
     kiss_power_reset();
-    return glora_configure(&phy, rx_trim);
+    return glora_configure(&phy, 0);
 }
 
 static void load_identity(void)
