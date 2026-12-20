@@ -1,0 +1,82 @@
+name: Firmware
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.board }} / ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {board: esp32s3, target: mc-companion, project: meshcore}
+          - {board: esp32s3, target: mc-repeater, project: meshcore}
+          - {board: esp32s3, target: mc-kiss, project: meshcore}
+          - {board: esp32s3, target: esp32-s3, project: core/esp32s3}
+          - {board: esp8266, target: mc-companion, project: meshcore/variants/2glora_8266}
+          - {board: esp8266, target: mc-repeater, project: meshcore/variants/2glora_8266}
+          - {board: esp8266, target: kiss-iq, project: meshcore/variants/2glora_8266}
+          - {board: esp8266, target: relay, project: core/esp8266/modem}
+    env:
+      BOARD: ${{ matrix.board }}
+      PROJECT: ${{ matrix.project }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Install PlatformIO
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+      - name: Prepare MeshCore
+        if: startsWith(matrix.project, 'meshcore')
+        run: bash meshcore/tools/bootstrap.sh
+      - name: Build firmware
+        shell: bash
+        run: |
+          if [[ "$BOARD" == esp32s3 ]]; then
+            "$PROJECT/pio.sh" run -e "$TARGET"
+          else
+            .venv/bin/pio run -d "$PROJECT" -e "$TARGET"
+          fi
+          src="$PROJECT/.pio/build/$TARGET"
+          prefix="2glora-$BOARD-$TARGET-${GITHUB_SHA:0:8}"
+          if [[ "$BOARD" == esp32s3 ]]; then
+            cp "$src/bootloader.bin" "$prefix-bootloader-0x0.bin"
+            cp "$src/partitions.bin" "$prefix-partitions-0x8000.bin"
+            cp "$src/firmware.bin" "$prefix-firmware-0x10000.bin"
+          else
+            cp "$src/firmware.bin" "$prefix-firmware-0x0.bin"
+          fi
+          sha256sum "$prefix"-*.bin
+      - uses: actions/upload-artifact@v7
+        with:
+          path: 2glora-*-firmware-*.bin
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: matrix.board == 'esp32s3'
+        with:
+          path: 2glora-*-bootloader-*.bin
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: matrix.board == 'esp32s3'
+        with:
+          path: 2glora-*-partitions-*.bin
+          archive: false
+          if-no-files-found: error

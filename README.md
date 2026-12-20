@@ -6,6 +6,10 @@ The radio uses undocumented hardware interfaces. Reception depends on oscillator
 
 Interoperability is still experimental. In particular, reception from ESP8266 to ESP32-S3 can be unreliable at SF6 or 62.5 kHz. MeshCore delivery and acknowledgements can require retries. A successful build does not establish link reliability.
 
+## Download firmware
+
+Open a successful [Firmware run](https://github.com/sleeply4cat/2glora/actions/workflows/firmware.yml) and download individual `.bin` files from Artifacts. Filenames include the board, PlatformIO environment, commit and flash offset. ESP8266 uses one image at `0x0`. For a fresh ESP32-S3 installation, use the bootloader at `0x0`, partition table at `0x8000` and application at `0x10000` from the same environment and run.
+
 ## Build from a fresh clone
 
 Use Linux, Git, GNU patch, Bash and Python 3.13 with venv. Run these commands in the repository root. PlatformIO downloads the board packages on the first build. The ESP32-S3 toolchain uses a separate PlatformIO installation directory.
