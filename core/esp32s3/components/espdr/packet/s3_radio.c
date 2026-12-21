@@ -1,7 +1,6 @@
 #include "s3_radio.h"
-#ifdef GLORA_AIR14
 #include "air14.h"
-#endif
+#include "esp_err.h"
 
 #include "capture.h"
 #include "esp_timer.h"
@@ -59,9 +58,8 @@ void glora_init(glora_receiver receiver, bool (*poll)(void))
 {
     rf_layout_init();
     espdr_boot();
-#ifdef GLORA_AIR14
     air14_init();
-#endif
+    ESP_ERROR_CHECK(air14_ready() ? ESP_OK : ESP_ERR_NO_MEM);
     packet_receiver = receiver;
     stop_requested = poll;
     lora_demod_set_record_hook(receive_packet);
@@ -136,15 +134,6 @@ struct s3_agc s3_radio_agc(void)
         .power = lora_demod_window_power(0),
         .scale = lora_demod_history_scale_percent(),
     };
-}
-
-bool s3_air14_active(void)
-{
-#ifdef GLORA_AIR14
-    return air14_ready();
-#else
-    return false;
-#endif
 }
 
 bool glora_busy(void)

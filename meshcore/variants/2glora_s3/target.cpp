@@ -289,7 +289,7 @@ bool GloraRadio::diagnostics(const char *command, char *reply) const
 {
 #ifndef CONFIG_IDF_TARGET_ESP32C3
     if (!strcmp(command, "get radio.backend")) {
-        strcpy(reply, s3_air14_active() ? "> AIR14" : "> stream");
+        strcpy(reply, "> AIR14");
         return true;
     }
     char a[16], b[16];

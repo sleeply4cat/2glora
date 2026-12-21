@@ -6,6 +6,7 @@
  */
 #include "lora_demod.h"
 #include "lora_synth.h"
+#include "air14.h"
 
 #include <string.h>
 
@@ -29,7 +30,7 @@ static uint64_t rng(void)
 }
 
 struct selftest_run {
-    unsigned sequence, guarded, burst_at, symbol_samples;
+    unsigned sequence, burst_at, symbol_samples;
 };
 
 static LORA_IDLE_CODE void selftest_unit(const uint8_t *buf, unsigned samples, void *context)
@@ -48,11 +49,8 @@ static LORA_IDLE_CODE void selftest_unit(const uint8_t *buf, unsigned samples, v
         buf = damaged;
     }
     lora_demod_put(run->sequence++, buf, samples);
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-    if (run->guarded)
-        lora_demod_selftest_pump_payload();
-#endif
-    while (lora_demod_pump()) {}
+    while (lora_demod_pump() || lora_demod_frontend_step(UINT32_MAX)) {}
+    while (air14_idle()) {}
 }
 
 LORA_IDLE_CODE unsigned lora_demod_selftest(unsigned n)
@@ -68,11 +66,11 @@ LORA_IDLE_CODE unsigned lora_demod_selftest(unsigned n)
         lora_demod_enable(0);
         return 0;
     }
-    if (lora_demod_set(1u | (8u << 8) | (0x34u << 16)))
+    if (lora_demod_set(3u | (8u << 8) | (0x34u << 16)))
         return 0;
     lora_demod_set_budget(0u);
     rng_state = 88172645463325252ull;
-    lora_demod_begin();
+    lora_demod_begin_split();
     lora_demod_bench();
 
 #if LORA_RUNTIME_SF
@@ -101,8 +99,8 @@ LORA_IDLE_CODE unsigned lora_demod_selftest(unsigned n)
             .dc_i = -20.0f - (float)(rng() % 20u), /* offsets the receiver shows */
             .dc_q = (float)(int)(rng() % 13u) - 6.0f,
         };
-        lora_demod_begin();
-        struct selftest_run run = { .guarded = long_frames, .symbol_samples = 2u * chips };
+        lora_demod_begin_split();
+        struct selftest_run run = { .symbol_samples = 2u * chips };
         if (burst) {
             cfg.noise_rms = 6.0f;
             /* At SF6 keep enough margin for the detector with half as many chips. */
@@ -112,13 +110,9 @@ LORA_IDLE_CODE unsigned lora_demod_selftest(unsigned n)
         }
         if (!lora_synth_stream_sf(payload, plen, &cfg, sf, rng(), selftest_unit, &run))
             break;
-        while (lora_demod_pump()) {}
+        lora_demod_finish();
         const lora_result *f = lora_demod_result(lora_demod_count() - 1u);
         int ok = f && (f->flags & 3u) == 3u && f->len == plen && memcmp(f->payload, payload, plen) == 0;
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-        if (run.guarded && lora_demod_poll_payload_max() > LORA_PUMP_PAYLOAD_CYCLES)
-            ok = 0;
-#endif
         if (ok)
             passed++;
     }

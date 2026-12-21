@@ -1,6 +1,4 @@
-#ifdef GLORA_AIR14
 #include "air14.h"
-#endif
 /*
  * Continuous acquisition on both CPU cores.
  *
@@ -347,14 +345,6 @@ ALWAYS_INLINE void pump_demod(unsigned b)
         return;
     }
 #endif
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-    /* The full SF8 guard is longer than one medium-bank interval. A
-     * bounded payload FFT fits in the early poll slot by itself. */
-    if (age + (LORA_PUMP_PAYLOAD_CYCLES + 6000u) / 15u < LINK_THRESHOLD_PAIRS) {
-        lora_demod_pump_payload();
-        return;
-    }
-#endif
 #ifdef ESPDR_STANDARD_PHY
     if (age < LINK_THRESHOLD_PAIRS - 1280u) {
         /* A single input chunk, with 80 us left to poll the bank boundary. */
@@ -682,9 +672,7 @@ static void pump_application(void)
     if (!dedicated_demod())
         stream_pump();
     else if (!lora_demod_pump()) {
-#ifdef GLORA_AIR14
         if (air14_idle()) return;
-#endif
         wait_cycles(480u);
     }
 }

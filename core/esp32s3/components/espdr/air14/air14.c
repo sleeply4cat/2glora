@@ -523,7 +523,6 @@ void air14_init(void)
     }
     return;
 failed:
-    /* Preserve the standard receiver if PSRAM or internal RAM is absent. */
     if (q) {
         free(q->delivered);
         free(q->reference);

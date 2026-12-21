@@ -1,30 +1,5 @@
-/*
- * Streaming LoRa demodulator for a CS8 stream normalized to two samples per chip.
- *
- * The stream arrives as capture units (lora_demod_put, ping-pong slots,
- * sequence-tagged). lora_demod_pump() turns them into chip-rate samples (DC
- * removal, 17-tap FIR, both decimation phases) in a ring and runs the
- * preamble detector and the time-sliced decoder; every call does as many
- * steps as its cycle budget allows, so it can sit in another loop's idle
- * moments. Pipeline, as in the whole-buffer reference decoder
- * (reference/lora_decode.c) and the Python prototype:
- *
- *   250 ksps cs8 -> DC removal -> FIR(17), decimate by 2, both phases
- * -> int8 chip ring, sized for long SF7 frames (128 symbols per phase on ESP32)
- *   -> pre-detector: autocorrelation at the symbol delay over ring 0, a few
- *      multiplies per chip; only while it is high (a train of up-chirps),
- *      detector windows: 128 chips every 32 chips, dechirp + FFT-128,
- *      peak/median > 6, a few windows with one stable bin
- *   -> frame: scan back to the train start, SFD check, sync alignment +-3
- *      chips, fractional offset (lambda) from the preamble, symbol windows
- *      with lambda rotation; candidates = 2 phases x 7 lambda offsets
- *   -> Gray -> diagonal deinterleave (SF-2 rows, 4/8 in the header block)
- *      -> Hamming -> dewhitening -> CRC-16 (SX127x variant)
- *
- * An accepted frame has a valid header and a valid CRC when present.
- * LORA_DETECT_AC 0 is the detector as first shipped: the windows run all the
- * time and a chain is 4 * (preamble - 2) of them.
- */
+/* S3 acquisition and synchronization. The frontend searches both chip
+ * phases. AIR14 decodes synchronized candidates and checks the payload CRC. */
 #ifndef LORA_DEMOD_H
 #define LORA_DEMOD_H
 
@@ -91,7 +66,7 @@ typedef struct {
 
 /* Stats since the last lora_demod_set(), indexed by LORA_STAT_*. */
 #define LORA_STAT_DETECTED 0  /* preamble chains that fired */
-#define LORA_STAT_DECODED 1   /* valid header and, when present, valid payload CRC */
+#define LORA_STAT_DECODED 1   /* valid header and payload CRC */
 #define LORA_STAT_FAILED 2    /* detections rejected: no SFD, runaway, all candidates bad */
 #define LORA_STAT_GAPS 3      /* units lost before the demodulator read them */
 #define LORA_STAT_LOST 4      /* frames the ring overtook, or a gap cut */
@@ -238,8 +213,8 @@ typedef struct {
 #endif
 #define LORA_PUMP_CALL_CYCLES (LORA_PUMP_SLICE_CYCLES + LORA_PUMP_STEP_CYCLES)
 
-/* Configures and enables (bit 0) the demodulator; bit 1 requires a CRC.
- * Bits 8..15 are the fixed preamble length for the legacy receiver
+/* Configures and enables (bit 0) the demodulator. CRC is mandatory.
+ * Bits 8..15 specify the preamble length
  * (4..255, 0 = 8). The spectral receiver locates the sync word and SFD in
  * the stream. Bits 16..23 are the sync word. Clears results and stats.
  * Returns 1 for an invalid configured length (1..3), 0 on success. */
@@ -261,14 +236,6 @@ int lora_demod_set_bandwidth(unsigned bw);
 int lora_demod_verify_resampler(void);
 /* Consume one bounded I/Q chunk, without executing a detector or decoder window. */
 void lora_demod_pump_feed(void);
-#if LORA_RX_PRECISION && LORA_SF == 8
-/* A feed chunk or one symbol, with no block decode or retry. */
-#define LORA_PUMP_PAYLOAD_CYCLES 64000u
-void lora_demod_pump_payload(void);
-uint32_t lora_demod_poll_payload_max(void);
-/* Run ready payload steps with the same guard as the live capture poll. */
-void lora_demod_selftest_pump_payload(void);
-#endif
 #endif
 /* Switches the demodulator on or off; configuration, results and stats stay. */
 void lora_demod_enable(int on);

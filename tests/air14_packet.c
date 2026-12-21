@@ -23,7 +23,7 @@ static void collect(const lora_result *f, unsigned slot)
     received++;
 }
 
-static void replay(unsigned cr, unsigned repeats)
+static void replay(unsigned cr, unsigned repeats, int overrun)
 {
     lora_synth_cfg cfg = {.preamble = 32, .sync_word = 0x34, .cr = cr, .has_crc = 1,
                           .pad = 3072, .snr_db = -120};
@@ -32,6 +32,7 @@ static void replay(unsigned cr, unsigned repeats)
     memset(samples + n * 2, 0, 8192);
     received = 0;
     lora_demod_begin_split();
+    if (overrun) air14_overrun();
     unsigned seq = 0;
     for (unsigned frame = 0; frame < repeats; frame++) {
         int handed_off = 0;
@@ -46,7 +47,11 @@ static void replay(unsigned cr, unsigned repeats)
                 assert(lora_demod_receiving());
             }
         }
-        assert(handed_off && received == frame + 1);
+        if (overrun) {
+            assert(!air14_ready() && !handed_off && !received && !lora_demod_count());
+        } else {
+            assert(handed_off && received == frame + 1);
+        }
     }
     lora_demod_finish();
     assert(!air14_busy() && !lora_demod_receiving());
@@ -65,7 +70,12 @@ int main(void)
     const unsigned sizes[] = {6,17,64,255};
     for (unsigned i = 0; i < 4; i++) {
         length = sizes[i];
-        for (unsigned cr = 1; cr <= 4; cr++) replay(cr, length == 17 ? 2 : 1);
+        for (unsigned cr = 1; cr <= 4; cr++) replay(cr, length == 17 ? 2 : 1, 0);
     }
-    puts("AIR14 packet handoff, repeated transmissions and capture restart OK");
+    length = 17;
+    replay(1, 1, 1);
+    replay(1, 1, 0);
+    lora_demod_set_record_hook(NULL);
+    assert(lora_demod_selftest(4) == 4);
+    puts("AIR14 handoff, repeats, archive overrun and capture restart OK");
 }

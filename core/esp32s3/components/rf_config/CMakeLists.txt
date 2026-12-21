@@ -66,7 +66,4 @@ if(GLORA_RX_BANKS STREQUAL "2")
     target_compile_definitions(${COMPONENT_LIB} INTERFACE ESPDR_RX_HEAP=1 LORA_RX_CFO_BRANCH=1)
 endif()
 
-if(GLORA_AIR14)
-    target_compile_definitions(${COMPONENT_LIB} INTERFACE GLORA_AIR14=1)
-    target_include_directories(${COMPONENT_LIB} INTERFACE "${ESPDR_FIRMWARE}/air14")
-endif()
+target_include_directories(${COMPONENT_LIB} INTERFACE "${ESPDR_FIRMWARE}/air14")

@@ -1,6 +1,5 @@
-#ifdef GLORA_AIR14
 #include "air14.h"
-#endif
+#include "esp_err.h"
 /* Standalone SDK entry point. The command interpreter owns the receiver. */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -26,9 +25,8 @@ static void command_task(void *argument)
 void app_main(void)
 {
     rf_layout_init();
-#ifdef GLORA_AIR14
     air14_init();
-#endif
+    ESP_ERROR_CHECK(air14_ready() ? ESP_OK : ESP_ERR_NO_MEM);
 #ifdef ESPDR_STANDARD_PHY
     /* Reuse the SDK's 8 KiB main-task stack. Starting a second stack while
      * app_main is alive would squeeze PHY initialization out of the SF8 heap. */

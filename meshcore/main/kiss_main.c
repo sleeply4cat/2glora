@@ -31,10 +31,7 @@ static bool serial_try_write(const uint8_t *p, size_t n)
     return written == n;
 }
 #else
-#define BOARD_NAME "2glora ESP32-S3"
-#ifdef GLORA_AIR14
-#include "air14.h"
-#endif
+#define BOARD_NAME "2glora ESP32-S3 AIR14"
 #include "soc/sens_struct.h"
 #include "s3_radio.h"
 #include "control.h"
@@ -286,14 +283,7 @@ void app_main(void)
     configure(&profile);
     load_identity();
     sample_temperature();
-#ifdef GLORA_AIR14
-    static kiss_driver air_driver;
-    air_driver = driver;
-    if (air14_ready()) air_driver.name = BOARD_NAME " AIR14";
-    kiss_init(&air_driver, profile);
-#else
     kiss_init(&driver, profile);
-#endif
 
     for (;;) {
         if (restarting) {

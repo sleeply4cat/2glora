@@ -10,9 +10,7 @@ Import("env")  # provided by PlatformIO's SCons runtime
 # path there silently picks up different defaults, including USB boot logs.
 root = Path(env.subst("$PROJECT_DIR"))
 name = env.subst("$PIOENV")
-config = "sdkconfig.mc-c3" if name.startswith("c3-") else "sdkconfig.mc"
-if name.startswith(("air14-", "mc-")):
-    config = "sdkconfig.mc-air14"
+config = "sdkconfig.mc-c3" if name.startswith("c3-") else "sdkconfig.mc-air14"
 env.BoardConfig().update("build.esp-idf.sdkconfig_path", str(root / config))
 
 if name.endswith(("-companion", "-repeater")):

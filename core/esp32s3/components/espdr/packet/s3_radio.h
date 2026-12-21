@@ -14,7 +14,6 @@ struct s3_agc {
 };
 
 struct s3_agc s3_radio_agc(void);
-bool s3_air14_active(void);
 void espdr_boot(void);
 unsigned espdr_send_iq(const struct iq_profile *, unsigned hz, unsigned pbus,
                        const uint8_t *, unsigned length, uint32_t *stats);

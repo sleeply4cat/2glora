@@ -1,5 +1,5 @@
 /*
- * Streaming LoRa demodulator at two complex samples per chip.
+ * S3 LoRa acquisition and synchronization for the AIR14 decoder.
  */
 #include "lora_demod.h"
 #include "lora_agc.h"
@@ -119,7 +119,6 @@ static struct {
 #endif
 #define RX_LEAD_CHIPS(preamble) LORA_LEAD_CHIPS_SF(preamble, RX_SF, RX_N)
 #define RX_BIN(bin) ((unsigned)(bin) & (RX_N - 1u))
-
 
 /*
  * Deviations from the whole-buffer reference decoder, each a value switch
@@ -265,7 +264,7 @@ static struct {
 #endif
 
 enum { P_SCANBACK, P_SFD, P_SYNC, P_LAMBDA, P_SFD2, P_SFD_VERIFY, P_SYNC_VERIFY,
-       P_FIND_SYNC, P_CLOCK, P_SYMBOLS, P_PHASE_CHECK, P_DC_CHECK, P_PREFIX };
+       P_FIND_SYNC, P_CLOCK, P_PREFIX };
 #if LORA_SYNC_BERNIER
 #define P_AFTER_SCAN P_LAMBDA /* the preamble tone first: the SFD alone cannot tell timing from carrier */
 /* the preamble tone is kept whole, modulo the FFT span, where the audited flow keeps its fraction */
@@ -502,8 +501,6 @@ struct rx_candidate {
     float clock_up, clock_delay, clock_ref, clock_rot;
     float timing_adjust, timing_rate, tone_adjust, tone_rate;
     unsigned clock_tracking, clock_high_confidence;
-    unsigned fixed_clock_reserved;
-    unsigned fixed_clock;
 #endif
 #endif
 };
@@ -575,7 +572,6 @@ struct spectral_workspace {
     uint32_t next_probe[LORA_STORAGE_N];
     unsigned spectra, spectrum_head, next_candidate;
     uint32_t history_start;
-    lora_result results[LORA_KEEP];
     uint8_t slots[SLOTS][SLOT_PAIR_BYTES * SLOT_SAMPLES];
     float power[LORA_STORAGE_N];
     /* The decoder gathers either a direct window or two interpolation
@@ -690,13 +686,12 @@ static lora_dsp_t spectral_dsp;
 #endif
 #define RX_CONTEXTS rx_pipeline.candidates
 #define RX_SLOTS spectral_work.slots
-#define RX_RESULTS spectral_work.results
 #define mag spectral_work.power
 #define win_gather spectral_work.window_seam
 #endif
 
 struct demod_state {
-    unsigned enabled, preamble, require_crc;
+    unsigned enabled, preamble;
 #if !LORA_SPECTRAL_RX
     lora_dsp_t dsp;
 #define RX_DSP dm.dsp
@@ -782,9 +777,6 @@ struct demod_state {
     uint32_t budget_unit;
     uint32_t allowance;
     uint32_t cycles, pump_max, step_max, windows;
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-    uint32_t poll_payload_max;
-#endif
     float ratio_max;
 
     /* detector */
@@ -797,14 +789,6 @@ struct demod_state {
     struct rx_candidate candidates[RX_CANDIDATES];
 #endif
 
-#if LORA_SPECTRAL_RX
-    uint32_t result_sync[LORA_KEEP];
-    uint32_t last_crc_end;
-#else
-    lora_result results[LORA_KEEP];
-#define RX_RESULTS dm.results
-#endif
-    unsigned results_n;
     uint32_t stat[LORA_STAT_COUNT];
 };
 #ifdef ESPDR_RX_HEAP
@@ -1082,9 +1066,7 @@ static unsigned packet_preamble(void)
 #endif
 }
 
-#ifdef GLORA_AIR14
 #include "air14.h"
-#endif
 
 /* ---- public state ------------------------------------------------------- */
 
@@ -1124,18 +1106,12 @@ void lora_demod_set_record_hook(void (*hook)(const lora_result *f, unsigned slot
 
 unsigned lora_demod_count(void)
 {
-#ifdef GLORA_AIR14
-    if (air14_count()) return air14_count();
-#endif
-    return dm.results_n;
+    return air14_count();
 }
 
 const lora_result *lora_demod_result(unsigned i)
 {
-#ifdef GLORA_AIR14
-    if (air14_count()) return air14_result(i);
-#endif
-    return i < dm.results_n ? &RX_RESULTS[i] : 0;
+    return air14_result(i);
 }
 
 unsigned lora_demod_active(void)
@@ -1186,10 +1162,7 @@ LORA_IDLE_CODE unsigned lora_demod_set(unsigned arg)
     lora_dsp_init(&RX_DSP, dm.preamble, sync_word ? sync_word : 0x34u);
 #endif
     feed_init();
-    dm.results_n = 0;
-#ifdef GLORA_AIR14
     air14_clear();
-#endif
     memset(dm.stat, 0, sizeof(dm.stat));
 #if LORA_RX_SPLIT
     rx_frontend.skipped = rx_frontend.windows = rx_frontend.step_max = 0;
@@ -1201,7 +1174,6 @@ LORA_IDLE_CODE unsigned lora_demod_set(unsigned arg)
     dm.step_max = 0;
     dm.ratio_max = 0.0f;
     dm.enabled = arg & 1u;
-    dm.require_crc = (arg >> 1) & 1u;
     LORA_BARRIER();
     return 0;
 }
@@ -1235,9 +1207,7 @@ static void demod_reset(void)
     dm.ring[1] = (int8_t *)LORA_DEM_RING_RAM + LORA_DEM_RING_BYTES;
 #endif
     dm.write_abs = 0;
-#ifdef GLORA_AIR14
     air14_reset(RX_SF, bandwidth_hz);
-#endif
     dm.scan_abs = 0;
 #if RX_HISTORY_EXTRA
     dm.history_pos = 0;
@@ -1275,14 +1245,8 @@ static void demod_reset(void)
     spectral_work.history_start = 0;
     memset(spectral_work.next_probe, 0, sizeof(spectral_work.next_probe));
 #endif
-    dm.results_n = 0;
-#ifdef GLORA_AIR14
     air14_clear();
-#endif
     dm.ratio_max = 0;
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-    dm.poll_payload_max = 0;
-#endif
 #if LORA_DETECT_AC
     dm.ac_sr = dm.ac_si = dm.ac_se = 0;
     for (unsigned i = 0; i < AC_WIN; i++)
@@ -1857,7 +1821,7 @@ static void feed_sample(int xr, int xi)
      * Differences cancel the DC itself. Clip each vote at 8 LSB so one
      * pulse cannot spoil a whole interval. Keep trying if gain settling
      * or an interferer occupied the beginning of the capture. */
-    if (dm.require_crc && !dm.dc_ready) {
+    if (!dm.dc_ready) {
         if (dc_k) {
             uint32_t last = (uint32_t)dm.hist[(k - 1u) & 31u];
             int di = a - (int16_t)last;
@@ -2097,7 +2061,6 @@ static void feed_cs16(const uint8_t *samples, unsigned n, unsigned frac_bits)
 
 static void pending_start(void);
 #if LORA_SPECTRAL_RX
-static int same_sync(const struct rx_candidate *a, const struct rx_candidate *b);
 #endif
 
 #if LORA_SPECTRAL_RX
@@ -2264,25 +2227,6 @@ static RX_APP_CODE int admit_probe(void)
         unsigned slot = 0;
         while (slot < RX_CANDIDATES && RX_CONTEXTS[slot].pending)
             slot++;
-#if SPECTRAL_PHASE
-        if (slot == RX_CANDIDATES) {
-            /* A spare timing attempt may yield to a new arrival while the
-             * primary attempt for its packet still has a context. */
-            for (unsigned i = 0; i < RX_CANDIDATES && slot == RX_CANDIDATES; i++) {
-                const struct rx_candidate *alt = &RX_CONTEXTS[i];
-                if (!alt->fixed_clock)
-                    continue;
-                for (unsigned j = 0; j < RX_CANDIDATES; j++) {
-                    const struct rx_candidate *primary = &RX_CONTEXTS[j];
-                    if (primary->pending && !primary->fixed_clock &&
-                        primary->stage == P_SYMBOLS && same_sync(alt, primary)) {
-                        slot = i;
-                        break;
-                    }
-                }
-            }
-        }
-#endif
         if (slot == RX_CANDIDATES)
             return 0;
         if (!tracking_probe(probe->window, probe->bin)) {
@@ -2387,76 +2331,15 @@ static void frame_done(uint32_t end)
     rx->pending = 0;
 }
 
-#if LORA_SPECTRAL_RX
-/* Only use the previous packet while it is still in the same continuous
- * history. No assumption of adjacency for the first decode. */
-static inline int recent_boundary(void)
-{
-    return dm.require_crc && dm.results_n && ring_holds(dm.last_crc_end) &&
-           (int32_t)(dm.last_crc_end - spectral_work.history_start) >= 0;
-}
-#endif
-
-static void commit_result(const lora_result *candidate, uint32_t end);
-
-static void restart_symbols(void);
+static void submit_air14(void);
 
 static void detection_failed(void)
 {
-#if RX_PHASE_RETRY
-    if (rx->saved_kind == SAVE_REPAIRED) {
-        commit_result(&rx->saved_frame, rx->saved_end);
-        return;
-    }
-    /* A timing adjustment derived from inter-chirp phase must also
-     * apply to the header. Reuse only a confirmed carrier branch and
-     * an earlier checked header, with no pending search work. */
-    if (rx->stage == P_SYMBOLS && rx->cand == TRACK_DC_RETRY && rx->aligned_retry_ok &&
-        rx->clock_tracking && dm.require_crc && rx->fec_sync_ok && !rx->fixed_clock &&
-        !spectral_work.probe_count && ring_holds(rx->other_sfd)) {
-        rx->cand = ALIGNED_RETRY;
-        restart_symbols();
-        return;
-    }
-    /* Reuse the checked SFD and header only after the centered grid
-     * failed. The normal search and queued probes have priority. */
-    if (rx->stage == P_SYMBOLS && rx->cand == DC_RETRY && rx->phase_probe_header &&
-        dm.require_crc && rx->fec_sync_ok && !rx->fixed_clock &&
-        !spectral_work.probe_count && ring_holds(rx->other_sfd)) {
-        rx->cand = TRACK_DC_RETRY;
-        restart_symbols();
-        return;
-    }
-#endif
-#if SPECTRAL_PHASE
-    /* A strong tail can extend the next weak train backwards. If the
-     * ordinary grids failed, refit once from the verified boundary.
-     * Repeat sync verification and all header/CRC checks in this context.
-     * lead == dm.preamble on the retry prevents another refit. */
-    if ((rx->stage == P_SYMBOLS || rx->stage == P_PHASE_CHECK || rx->stage == P_DC_CHECK) &&
-        rx->lead > dm.preamble && dm.preamble >= 3u && !rx->fixed_clock &&
-        !spectral_work.probe_count && recent_boundary()) {
-        uint32_t expected = rx->t_grid + (rx->lead - dm.preamble) * RX_N;
-        int32_t gap = (int32_t)(expected - dm.last_crc_end);
-        int32_t half = (int32_t)RX_N / 2;
-        if (gap >= -half && gap < half) {
-            float quality = rx->quality;
-            pending_start();
-            rx->quality = quality;
-            rx->phase_rotation = 0.0f;
-            rx->observed_start = rx->t_app = dm.last_crc_end;
-            rx->lead = dm.preamble;
-            rx->observed = 1u;
-            rx->stage = P_AFTER_SCAN;
-            return;
-        }
-    }
-#endif
 #if RX_PREFIX_RETRY
     /* Once the ordinary search has failed, the beginning of a train
      * can still give a better boundary than its last visible chip.
      * With an existing sync boundary use it only for a weak signal. */
-    if (dm.preamble == 8u && dm.require_crc && rx->clock_tracking &&
+    if (dm.preamble == 8u && rx->clock_tracking &&
         !spectral_work.probe_count && rx->observed >= 5u &&
         (rx->stage == P_FIND_SYNC || rx->stage == P_SCANBACK || rx->stage == P_SFD) &&
         ring_holds(rx->observed_start)) {
@@ -2466,9 +2349,8 @@ static void detection_failed(void)
         rx->stage = P_PREFIX;
         return;
     }
-    if ((rx->stage == P_SYMBOLS || rx->stage == P_DC_CHECK || rx->stage == P_PHASE_CHECK ||
-         rx->stage == P_SYNC_VERIFY || rx->stage == P_SFD_VERIFY) &&
-        dm.preamble == 8u && dm.require_crc && !rx->fixed_clock && rx->clock_tracking &&
+    if ((rx->stage == P_SYNC_VERIFY || rx->stage == P_SFD_VERIFY) &&
+        dm.preamble == 8u && rx->clock_tracking &&
         !spectral_work.probe_count && rx->snr_db < 0.0f && rx->lead >= 2u && rx->lead <= 10u &&
         rx->cand < PREFIX_RETRY &&
         ring_holds(rx->t_grid + (rx->lead - 7u) * RX_N)) {
@@ -2482,99 +2364,6 @@ static void detection_failed(void)
     TRACE("lora: detection failed (stage %u, candidate %u)\n", rx->stage, rx->cand);
 }
 
-#if LORA_SPECTRAL_RX
-static int same_sync(const struct rx_candidate *a, const struct rx_candidate *b)
-{
-    int32_t dt = (int32_t)(a->t_frame + a->lead * RX_N - b->t_frame - b->lead * RX_N);
-    return dt >= -3 && dt <= 3 && fabsf(a->fc - b->fc) <= 3.0f;
-}
-#endif
-
-static void commit_result(const lora_result *candidate, uint32_t end)
-{
-#if LORA_SPECTRAL_RX
-    /* Independent peaks can converge on the same SFD even when they
-     * observed different amounts of the beginning of the preamble. */
-    uint32_t sync = rx->t_frame + rx->lead * RX_N;
-#if SPECTRAL_PHASE && defined(LORA_RX_CFO_BRANCH)
-    if (candidate->flags & LORA_RESULT_CRC_OK) {
-        sync = candidate->start_chip + rx->lead * RX_N;
-        if (rx->observed)
-            sync += rx->t_grid - rx->observed_start;
-    }
-#endif
-    for (unsigned i = 0; i < dm.results_n; i++) {
-        const lora_result *previous = &RX_RESULTS[i];
-        int32_t dt = (int32_t)(sync - dm.result_sync[i]);
-        int32_t df = candidate->cfo_hz - previous->cfo_hz;
-        int32_t bin_hz = LIVE_BW_HZ / RX_N;
-#if RX_OUTER_BAND
-        /* Independent alignments of the same CRC frame can differ
-         * by slightly over one bin even at the same sync instant. */
-        if (bandwidth_hz == NBLORA_BW_DEFAULT && (candidate->flags & LORA_RESULT_CRC_OK))
-            bin_hz *= 2;
-#endif
-        int same_grid = dt >= -3 && dt <= 3 && df >= -bin_hz && df <= bin_hz;
-#if RX_OUTER_BAND
-        /* Decimation to one sample per chip aliases carriers one BW apart.
-         * Require the same sync instant, a full CRC payload comparison below
-         * and agreement within one bin after folding this ambiguity. */
-        if (!same_grid && dt == 0 && bandwidth_hz == NBLORA_BW_DEFAULT &&
-            candidate->len >= 8u && (candidate->flags & LORA_RESULT_CRC_OK)) {
-            int32_t residual = (df < 0 ? -df : df) - (int32_t)LIVE_BW_HZ;
-            same_grid = residual >= -bin_hz / 2 && residual <= bin_hz / 2;
-        }
-#endif
-#if SPECTRAL_PHASE && defined(LORA_RX_CFO_BRANCH)
-        /* Two SFD peaks can place the same upchirp on different timing
-         * grids. One chip of delay then adds one bin of carrier. Check
-         * the invariant tone before comparing complete CRC payloads.
-         * Keep independent transmissions and short messages separate. */
-        int32_t half = (int32_t)RX_N / 2;
-        if (!same_grid && dt >= -half && dt <= half && candidate->len >= 8u &&
-            (candidate->flags & LORA_RESULT_CRC_OK)) {
-            int32_t bw = (int32_t)LIVE_BW_HZ;
-            int32_t residual = df * (int32_t)RX_N - dt * bw;
-            same_grid = residual >= -bw && residual <= bw;
-        }
-#endif
-        if (same_grid && previous->len == candidate->len &&
-            (previous->flags & LORA_RESULT_CRC_OK) == (candidate->flags & LORA_RESULT_CRC_OK) &&
-            !memcmp(previous->payload, candidate->payload, candidate->len)) {
-            frame_done(end);
-            return;
-        }
-    }
-    if (dm.require_crc && (!recent_boundary() || (int32_t)(end - dm.last_crc_end) > 0))
-        dm.last_crc_end = end;
-    dm.result_sync[dm.results_n < LORA_KEEP ? dm.results_n : LORA_KEEP - 1u] = sync;
-#if SPECTRAL_PHASE
-    if (candidate->flags & LORA_RESULT_CRC_OK) {
-        for (unsigned i = 0; i < RX_CANDIDATES; i++) {
-            struct rx_candidate *other = &RX_CONTEXTS[i];
-            if (other != rx && other->pending && (other->fixed_clock || rx->fixed_clock) &&
-                (other->stage == P_CLOCK || other->stage == P_SYMBOLS) && same_sync(rx, other))
-                other->pending = 0;
-        }
-    }
-#endif
-#endif
-    dm.stat[LORA_STAT_DECODED]++;
-    const unsigned slot = dm.results_n < LORA_KEEP ? dm.results_n : LORA_KEEP - 1u;
-    lora_result *f = &RX_RESULTS[slot];
-    if (dm.results_n < LORA_KEEP)
-        dm.results_n++;
-    *f = *candidate;
-#ifdef GLORA_AIR14
-    if (air14_count()) {
-        lora_result *out = air14_push();
-        if (out) *out = *candidate;
-    }
-#endif
-    if (record_hook)
-        record_hook(f, slot);
-    frame_done(end);
-}
 
 static void frame_lost(void)
 {
@@ -2621,7 +2410,6 @@ static void pending_start(void)
     rx->clock_tracking = 1;
 #endif
     rx->clock_high_confidence = 0;
-    rx->fixed_clock_reserved = rx->fixed_clock = 0;
 #endif
 #endif
     rx->saw_crc_header = 0;
@@ -2662,766 +2450,16 @@ static void rot_build(float lam)
 #endif
 }
 
-/* Candidate rx->cand as (decimation phase, lambda), and under LORA_SYNC_BERNIER
- * also its symbol offset and window base. The phases interleave - one 250 ksps
- * sample apart, half a chip - and phase 1's windows see the tone half a bin
- * higher. The ring is shorter than a long frame and a retry re-reads it from
- * the start, so the likeliest candidates have to come first. */
-static void cand_params(unsigned *phase, float *lam)
+static void submit_air14(void)
 {
-#if LORA_SYNC_BERNIER
-    /* round the frame's own grid: the other ring and a one-bin offset of every
-     * value first - those no rotation can stand in for - then the rotation
-     * moved in steps of a tenth of a bin to three tenths either way: a
-     * stepped chirp whose frequency writes run late puts some symbol values
-     * next to a decision boundary, where only a rotation of the right size
-     * reads them all; then the two branches of the SFD's 64-bin ambiguity
-     * (the timing and the carrier offset by 64 bins, which is 64 chips) and
-     * a quarter-bin rotation on the other ring */
-    static const int8_t dk[14] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 1, 0, 0 };
-    static const uint8_t dr[14] = { 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1 };
-    static const float dl[14] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.1f, -0.1f, 0.2f, -0.2f, 0.3f, -0.3f,
-                                  0.0f, 0.0f, 0.25f, -0.25f };
-    static const int8_t ds[14] = { 0, 0, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    unsigned attempt = rx->cand;
-#if RX_PHASE_RETRY
-    /* Extra retries reuse the aligned grid, outside the table indices. */
-    if (attempt >= PHASE_RETRY)
-        attempt = 0;
-#endif
-    float fine_rotation = 0.0f;
-#if SPECTRAL_PHASE
-    if (rx->phase_rotation != 0.0f && attempt >= 4u) {
-        if (attempt == 4u) {
-            attempt = 0;
-            fine_rotation = rx->phase_rotation;
-        } else {
-            attempt--;
-        }
-    }
-#endif
-#if LORA_RX_COHERENT
-    /* After a validated CRC header, reuse the first one-bin retry for
-     * a phase-aware reading on the aligned grid. Keep the retry count. */
-    if (current_erasures()->coherent)
-        attempt = 0;
-#endif
-    unsigned r = rx->phase_first ^ dr[attempt];
-    float a = rx->a + (RX_N / 2.0f) * (float)dk[attempt];
-    int shift = r && rx->e < 0.0f ? -1 : 0; /* ring 1 lies half a chip later */
-    float tone = rx->tone + a + (float)shift + 0.5f * (float)r + dl[attempt] + fine_rotation;
-    int whole = lora_lrintf(tone);
-    *phase = r;
-    *lam = tone - (float)whole;
-    rx->symoff = RX_BIN(whole + ds[attempt]);
-    rx->t_app = (uint32_t)((int32_t)rx->t_grid + lora_lrintf(a) + shift);
-#elif LORA_TIMING_PHASE
-    /* the frame's own grid first, both grids at the measured offset, then the
-     * offsets in step with their distance; ring 1's windows lie half a chip
-     * later, so its tone sits half a bin higher: rotation lam0 + 0.5 */
-    static const unsigned other[14] = { 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 };
-    static const float dlam[14] = { 0.0f, 0.0f, 0.5f, -0.5f, -0.5f, 0.5f, 1.0f, -1.0f, -1.0f, 1.0f,
-                                    1.5f, -1.5f, -1.5f, 1.5f };
-    *phase = other[rx->cand] ^ rx->phase_first;
-    *lam = rx->lam0 + dlam[rx->cand] + (*phase ? 0.5f : 0.0f);
-#elif LORA_CAND_REFERENCE_ORDER
-    *phase = rx->cand / 7u;
-    *lam = rx->lam0 + dlam_ref[rx->cand % 7u];
-#else
-    *phase = rx->cand & 1u;
-    *lam = rx->lam0 + dlam_tab[rx->cand >> 1u] + (*phase ? -0.5f : 0.0f);
-#endif
-}
-
-static void restart_symbols(void)
-{
-#ifdef GLORA_AIR14
-    if (dm.split && dm.require_crc && air14_ready()) {
-        air14_offer(rx->t_frame + RX_LEAD_CHIPS(rx->lead), rx->fc, 2 * rx->e,
+    air14_offer(rx->t_frame + RX_LEAD_CHIPS(rx->lead), rx->fc, 2 * rx->e,
                 rx->quality, rx->t_frame, rx->phase, rx->snr_db);
-        frame_done(rx->t_frame);
-        return;
-    }
-#endif
-    rx->stage = P_SYMBOLS;
-    rx->sym_i = 0;
-    rx->collected = 0;
-    rx->nib_len = 0;
-    rx->first = 1;
-    rx->cand_score = 0.0f;
-#if LORA_RX_IMPULSE
-    rx->impulse_floor = 0;
-#endif
-#if LORA_CR1_ERASURES
-    struct rx_erasures *erasures = current_erasures();
-#if LORA_RX_COHERENT
-    erasures->coherent = rx->cand == 2u && dm.require_crc && rx->saw_crc_header && rx->fec_sync_ok;
-    /* Spend one existing retry on the aligned grid. SF8 needs its
-     * early one-bin alternatives for frames with residual drift. Keep
-     * them on every SF for strong signals near the passband edge. */
-    if (dm.require_crc && rx->saw_crc_header && rx->fec_sync_ok &&
-        (rx->snr_db < 0.0f || fabsf(rx->fc) < RX_N * 0.18f) &&
-        rx->cand == (RX_SF == 8 ? 13u : 3u))
-        erasures->coherent = 2u;
-#if RX_PHASE_RETRY
-    if (rx->cand >= PHASE_RETRY)
-        erasures->coherent = 2u;
-#endif
-#endif
-    erasures->count = 0;
-#if LORA_RX_SOFT_FEC
-    erasures->corrected_bits = erasures->bad_tail = 0;
-#endif
-#if LORA_RX_WEAK_CR1
-    erasures->weak_count = erasures->tail_syndrome = 0;
-#endif
-    erasures->tail_unconfirmed = 0;
-#endif
-    cand_params(&rx->phase, &rx->lam);
-    rot_build(rx->lam);
-#if SPECTRAL_PHASE
-    rx->clock_rot = 0.0f;
-    float phase_offset = rx->phase ? (rx->e < 0.0f ? -0.5f : 0.5f) : 0.0f;
-    rx->timing_adjust = rx->e - phase_offset;
-    rx->tone_adjust = 0.0f;
-    rx->timing_rate = rx->tone_rate = 0.0f;
-#if RX_PHASE_RETRY
-    /* T = f - u. Keep the upchirp tone, adjust delay by the
-     * fractional carrier residual measured between preamble chirps. */
-    if (rx->cand == PHASE_RETRY || (rx->cand == ALIGNED_RETRY && rx->phase_cfo_known))
-        rx->timing_adjust += lora_wrapf(rx->phase_cfo - rx->fc, 1.0f);
-#endif
-#endif
+    frame_done(rx->t_frame);
 }
-
-#if SPECTRAL_PHASE
-/* An independent hypothesis for small clock errors. Preserve the aligned
- * grid while the other candidate tracks timing and carrier. Only CRC can
- * choose between them. Reserve it after the tracked header has a CRC. */
-static __attribute__((noinline)) void start_fixed_clock(struct rx_candidate *tracking, struct rx_candidate *alternative)
-{
-    tracking->fixed_clock_reserved = 1;
-#if LORA_RUNTIME_SF
-    rx_coeff_t *rotation = alternative->rot;
-#if !LORA_RX_Q15
-    int16_t *q_rotation = alternative->q_rot;
-#endif
-#endif
-    *alternative = *tracking;
-#if LORA_RUNTIME_SF
-    alternative->rot = rotation;
-#if !LORA_RX_Q15
-    alternative->q_rot = q_rotation;
-#endif
-#endif
-    alternative->clock_tracking = alternative->clock_high_confidence = 0;
-    alternative->fixed_clock = 1;
-    alternative->phase_probe = 0;
-    alternative->cand = 0;
-    struct rx_candidate *previous = rx;
-    rx = alternative;
-    restart_symbols();
-    rx = previous;
-}
-
-static __attribute__((noinline)) void reserve_fixed_clock(void)
-{
-    if (spectral_work.probe_count || !rx->clock_tracking || rx->fixed_clock_reserved || !rx->has_crc || rx->plen < 24u)
-        return;
-    for (unsigned i = 0; i < RX_CANDIDATES; i++) {
-        struct rx_candidate *other = &RX_CONTEXTS[i];
-        if (other == rx ||
-            (other->pending && ((other->stage != P_CLOCK && other->stage != P_SYMBOLS) || !same_sync(rx, other))))
-            continue;
-        /* Two grids can recover the same CRC header. Do not evict the
-         * stronger one to run a second clock on the weaker one. */
-        if (other->pending && other->stage == P_SYMBOLS && other->saw_crc_header &&
-            other->header_score > rx->header_score)
-            continue;
-        start_fixed_clock(rx, other);
-        return;
-    }
-}
-#endif
 
 #if LORA_SPECTRAL_RX
 enum { PHASE_PROBE_IDLE, PHASE_PROBE_OTHER, PHASE_PROBE_DONE };
 #endif
-
-static void candidate_fail(void)
-{
-    dm.stat[LORA_STAT_REJECTED]++;
-    TRACE("  candidate %u (phase %u, lam %.3f) failed at symbol %u\n", rx->cand, rx->phase, rx->lam,
-          rx->sym_i);
-#if LORA_SPECTRAL_RX
-    if (rx->phase_probe == PHASE_PROBE_OTHER) {
-        rx->phase_probe = PHASE_PROBE_DONE;
-        rx->cand = 0;
-        restart_symbols();
-        return;
-    }
-#endif
-    unsigned attempts = 14u;
-#if SPECTRAL_PHASE
-    attempts += rx->phase_rotation != 0.0f;
-#endif
-#if RX_PHASE_RETRY
-    /* Preserve the identity of a failed extra grid for detection_failed,
-     * including a header mismatch that bypasses candidate_fail. */
-    if (rx->cand >= DC_RETRY) {
-        detection_failed();
-        return;
-    }
-#endif
-    if (++rx->cand >= attempts) {
-#if RX_PHASE_RETRY
-        if (RX_SF == 6 && rx->cand <= PHASE_RETRY && dm.require_crc && rx->saw_crc_header &&
-            rx->snr_db < 0.0f && rx->fec_sync_ok && rx->phase_cfo_known && rx->clock_tracking &&
-            !spectral_work.probe_count && fabsf(lora_wrapf(rx->phase_cfo - rx->fc, 1.0f)) < 0.34f) {
-            rx->stage = P_PHASE_CHECK;
-            return;
-        }
-        /* The ordinary grids and any phase retry have failed. Check
-         * the other SFD before local centering on every spreading factor. */
-        if (rx->cand <= DC_RETRY && dm.require_crc && rx->fec_sync_ok &&
-            !rx->fixed_clock && !spectral_work.probe_count && ring_holds(rx->other_sfd)) {
-            rx->stage = P_DC_CHECK;
-            return;
-        }
-#endif
-        if (rx->saved_kind == SAVE_NO_CRC && !rx->saw_crc_header)
-            commit_result(&rx->saved_frame, rx->saved_end);
-        else
-            detection_failed();
-        return;
-    }
-    restart_symbols();
-}
-
-static int read_payload(uint8_t *payload, const uint8_t *whitening)
-{
-    for (unsigned i = 0; i < rx->plen; i++)
-        payload[i] = (rx->nib[5u + 2u * i] | (rx->nib[6u + 2u * i] << 4)) ^ whitening[i];
-    if (!rx->has_crc)
-        return 1;
-    unsigned at = 5u + 2u * rx->plen;
-    unsigned rxcrc = (unsigned)rx->nib[at] | ((unsigned)rx->nib[at + 1] << 4) |
-                     ((unsigned)rx->nib[at + 2] << 8) | ((unsigned)rx->nib[at + 3] << 12);
-    return rxcrc == lora_frame_crc(payload, rx->plen);
-}
-
-#if LORA_CR1_ERASURES
-static void measure_cr1_symbol(unsigned position, float peak)
-{
-    struct rx_erasures *state = current_erasures();
-    float energy = 0.0f;
-    for (unsigned k = 0; k < RX_N; k++)
-        energy += mag[k];
-    if (position == 0 || energy > state->loudest) {
-        state->symbol = position;
-        state->loudest = energy;
-        state->peak = peak;
-    }
-#if LORA_RX_WEAK_CR1
-    /* A low peak relative to the whole spectrum marks an uncertain
-     * symbol even in stationary noise. Avoid division in the hot path. */
-    if (!position || peak * state->weakest_energy < state->weakest_peak * energy) {
-        state->weakest = position;
-        state->weakest_peak = peak;
-        state->weakest_energy = energy;
-    }
-    /* The strongest bin is already represented in the interleaver.
-     * Keep three alternate XOR masks with 8-bit spectrum-normalized losses. */
-    unsigned top[4] = {0};
-    for (unsigned k = 1; k < RX_N; ++k) {
-        unsigned i = k < 4 ? k : 4;
-        if (i == 4 && mag[k] <= mag[top[3]]) continue;
-        while (i && mag[k] > mag[top[i - 1]]) {
-            if (i < 4) top[i] = top[i - 1];
-            --i;
-        }
-        if (i < 4) top[i] = k;
-    }
-    const float scale = 255.0f / (energy + 1e-12f);
-    for (unsigned i = 0; i < 3; ++i) {
-        unsigned other = top[i + 1];
-        unsigned mask = RX_BIN(other - rx->symoff - 1u) ^ RX_BIN(top[0] - rx->symoff - 1u);
-        mask ^= mask >> 1;
-        state->flip[position][i] = (uint8_t)RX_BIN((mask << position) | (mask >> (RX_SF - position)));
-        float gap = (mag[top[0]] - mag[other]) * scale;
-        state->loss[position][i] = (uint8_t)(gap >= 255.f ? 255 : (unsigned)(gap + .5f));
-    }
-#endif
-    state->total = position == 0 ? energy : state->total + energy;
-}
-static int can_record_erasure(void)
-{
-    /* Leave the block that carries the checksum intact. Repairing data
-     * and its check bits with the same erasure would correlate them. */
-    return current_erasures()->count < RX_ERASURE_PATCHES &&
-           rx->nib_len + RX_SF <= 5u + 2u * rx->plen;
-}
-
-#if LORA_RX_WEAK_CR1 || LORA_RX_SOFT_FEC
-/* Relative to the penultimate byte, nibbles 0,1 pair with 6,7 and
- * 2,3 with 4,5. The final two payload bytes enter this CRC by XOR. */
-static inline int paired_tail_errors(unsigned m)
-{
-    return ((m & 3u) & (m >> 6)) || ((m & 12u) & (m >> 2));
-}
-#endif
-
-#if LORA_RX_SOFT_FEC
-/* One reliability per Gray bit. The most powerful competing bin with
- * that bit reversed sets the penalty. Weight diffuse spectra less. */
-static RX_APP_CODE void measure_fec_symbol(unsigned column, unsigned k)
-{
-    struct rx_erasures *state = current_erasures();
-    float second[8] = {0};
-    float energy = 0.0f, floor_power = 0.0f;
-    unsigned best = RX_BIN(k - rx->symoff - 1u);
-    for (unsigned other = 0; other < (unsigned)RX_N; ++other) {
-        float power = mag[other];
-        energy += power;
-        /* A bin below every existing competitor cannot affect a cost.
-         * A stale minimum remains a valid lower bound. */
-        if (!(other & 31u) && other) {
-            floor_power = second[0];
-            for (unsigned i = 1; i < RX_SF; ++i)
-                if (second[i] < floor_power) floor_power = second[i];
-        }
-        if (power <= floor_power) continue;
-        unsigned mask = best ^ RX_BIN(other - rx->symoff - 1u);
-        mask ^= mask >> 1;
-        while (mask) {
-            unsigned bit = (unsigned)__builtin_ctz(mask);
-            if (power > second[bit]) second[bit] = power;
-            mask &= mask - 1u;
-        }
-    }
-    float scale = 255.0f / (energy + 1e-12f);
-    for (unsigned bit = 0; bit < RX_SF; ++bit) {
-        unsigned row = (column + bit) % RX_SF;
-        float cost = (mag[k] - second[bit]) * scale;
-        state->reliability[row][column] = (uint8_t)(cost >= 255.0f ? 255u : (unsigned)(cost + .5f));
-    }
-}
-
-/* On a failed first header, retain max-log bit costs on the other
- * sampling phase. Reduced headers append parity and zero before the
- * inverse Gray map. Both low binary bits are therefore zero before
- * the +1 symbol offset. SF6 uses all bins. No extra FFT or history. */
-static RX_APP_CODE unsigned measure_header(unsigned column)
-{
-    unsigned rows = LORA_HEADER_ROWS(RX_SF);
-    unsigned trim = RX_SF - rows;
-    float power[8][2] = {{0}};
-    float energy = 0.0f, peak = -1.0f;
-    unsigned best = 0;
-    for (unsigned i = 0; i < RX_N; ++i) {
-        float p = mag[i];
-        energy += p;
-        unsigned g = RX_BIN(i - rx->symoff - 1u);
-        if (trim && (g & 3u)) continue;
-        if (p > peak) {
-            best = i;
-            peak = p;
-        }
-        g = (g ^ (g >> 1)) >> trim;
-        for (unsigned j = 0; j < rows; ++j) {
-            unsigned bit = (g >> j) & 1u;
-            if (p > power[j][bit]) power[j][bit] = p;
-        }
-    }
-    struct rx_erasures *state = current_erasures();
-    for (unsigned j = 0; j < rows; ++j) {
-        unsigned row = (column + j) % rows;
-        float cost = 255.0f * fabsf(power[j][1] - power[j][0]) / (energy + 1e-12f);
-        state->reliability[row][column] = (uint8_t)(cost + 0.5f);
-    }
-    return best;
-}
-
-/* Same generator as lora_hamming_encode for CR 4/6..4/8. Truncate
- * the parity columns on the right. Headers always use CR 4/8. */
-static inline unsigned fec_word(unsigned nib, unsigned cr)
-{
-    return (((nib & 1u) ? 0x8bu : 0u) ^ ((nib & 2u) ? 0x4eu : 0u) ^
-            ((nib & 4u) ? 0x2du : 0u) ^ ((nib & 8u) ? 0x17u : 0u)) >> (4u - cr);
-}
-
-/* A tie keeps the hard decision. */
-static RX_APP_CODE unsigned soft_word(unsigned word, unsigned hard, unsigned cr, const uint8_t *loss)
-{
-    unsigned pick = hard, minimum = ~0u;
-    for (unsigned v = 0; v < 16u; ++v) {
-        unsigned changes = fec_word(v, cr) ^ word;
-        unsigned cost = 0;
-        while (changes) {
-            unsigned col = 3u + cr - (unsigned)__builtin_ctz(changes);
-            cost += loss[col];
-            changes &= changes - 1u;
-        }
-        if (cost < minimum) {
-            minimum = cost;
-            pick = v;
-        } else if (cost == minimum) {
-            pick = hard; /* ambiguous soft minimum */
-        }
-    }
-    return pick;
-}
-
-/* Among the legal words choose a unique minimum loss. Accumulate
- * one alternative for the entire timing hypothesis, never a CRC loop. */
-static RX_APP_CODE void record_fec_block(const unsigned *words, unsigned first)
-{
-    struct rx_erasures *state = current_erasures();
-    unsigned cr = rx->cr;
-    uint32_t delta = 0;
-    for (unsigned j = 0; j < RX_SF && first + j < rx->need; ++j) {
-        unsigned hard = rx->nib[first + j];
-        if (fec_word(hard, cr) == words[j]) continue;
-        unsigned pick = soft_word(words[j], hard, cr, state->reliability[j]);
-        if (first + j >= 1u + 2u * rx->plen) {
-            /* Never patch the last two bytes or the CRC. Require soft
-             * agreement there even for a repair earlier in the frame. */
-            state->bad_tail |= 1u << (first + j - (1u + 2u * rx->plen));
-            if (pick != hard) state->tail_unconfirmed = 1;
-            continue;
-        }
-        delta |= (uint32_t)(hard ^ pick) << (4u * j);
-    }
-    if (delta) {
-        for (uint32_t d = delta; d; d &= d - 1u)
-            ++state->corrected_bits;
-        if (state->count < RX_ERASURE_PATCHES)
-            state->patches[state->count++] = (struct rx_erasure_patch){delta, (uint16_t)first};
-        else
-            state->corrected_bits = ~0u;
-    }
-}
-#endif
-
-static RX_APP_CODE int try_erasures(uint8_t *payload, const uint8_t *whitening)
-{
-    const struct rx_erasures *state = current_erasures();
-    const struct rx_erasure_patch *patches = state->patches;
-    unsigned count = state->count;
-#if LORA_RX_WEAK_CR1
-    /* Keep the existing burst-repair attempt intact. Never combine
-     * it with weak guesses and never add another CRC attempt. */
-    if (!count) {
-        patches = state->weak;
-        count = state->weak_count;
-    }
-#endif
-    if (!count || state->tail_unconfirmed)
-        return 0;
-    for (unsigned i = 0; i < count; i++) {
-        const struct rx_erasure_patch *patch = &patches[i];
-        /* The final two data bytes enter the wire CRC by XOR. Avoid
-         * validating a multi-bit column repair there with that CRC.
-         * Patches are disjoint whole blocks preceding the CRC, so at
-         * most one intersects these four rows. The overlap check keeps
-         * the shift below 32 even on SF8. */
-        unsigned suffix = 1u + 2u * rx->plen;
-        if (rx->cr == 1u && (unsigned)patch->first + RX_SF > suffix) {
-            unsigned skip = suffix > patch->first ? suffix - patch->first : 0u;
-            uint32_t delta = patch->delta >> (4u * skip);
-            if (delta & (delta - 1u))
-                return 0;
-        }
-        for (unsigned row = 0; row < RX_SF; row++)
-            rx->nib[patch->first + row] ^= (patch->delta >> (4u * row)) & 15u;
-    }
-    return read_payload(payload, whitening);
-}
-#endif
-
-#if LORA_RX_COHERENT
-/* A symbol changes a complete column of the diagonal interleaver.
- * The ordinary FEC scratch now holds four (row mask, cost) pairs per
- * symbol. Gray differences rotate by the transmitted column index. */
-static RX_APP_CODE void column_peaks(unsigned col)
-{
-    struct rx_erasures *state = current_erasures();
-    unsigned top[5] = {0};
-    float sum = 0.0f;
-    for (unsigned k = 0; k < RX_N; ++k) {
-        sum += mag[k];
-        if (k >= 5u && mag[k] <= mag[top[4]]) continue;
-        unsigned i = k < 5u ? k : 4u;
-        while (i && mag[k] > mag[top[i - 1u]]) {
-            top[i] = top[i - 1u];
-            --i;
-        }
-        top[i] = k;
-    }
-    float scale = 255.0f / (sum + 1e-12f);
-    for (unsigned i = 0; i < 4u; ++i) {
-        unsigned alt = top[i + 1u];
-        unsigned mask = RX_BIN(top[0] - rx->symoff - 1u) ^ RX_BIN(alt - rx->symoff - 1u);
-        mask ^= mask >> 1;
-        state->reliability[col][2u * i] = (uint8_t)RX_BIN((mask << col) | (mask >> (RX_SF - col)));
-        state->reliability[col][2u * i + 1u] = (uint8_t)((mag[top[0]] - mag[alt]) * scale + 0.5f);
-    }
-}
-
-/* Assume at most one wrong symbol per block. All failing rows must
- * have the same syndrome, and one measured alternative must explain
- * their entire mask. Reject ambiguous minima before publishing. */
-static RX_APP_CODE void repair_column(unsigned *acc)
-{
-    struct rx_erasures *state = current_erasures();
-    unsigned cr = rx->cr, mask = 0, check = 0;
-    for (unsigned j = 0; j < RX_SF; ++j) {
-        unsigned w = acc[j];
-        unsigned s = cr == 1u ? (unsigned)__builtin_parity(w) :
-                     ((w ^ (w >> 2) ^ (w >> 3) ^ (w >> 4)) & 3u);
-        if (!s) continue;
-        if (check && s != check) state->invalid_column = 1;
-        check = s;
-        mask |= 1u << j;
-        unsigned row = rx->nib_len + j;
-        if (row >= 1u + 2u * rx->plen && row < rx->need)
-            state->bad_tail |= 1u << (row - 1u - 2u * rx->plen);
-    }
-    if (!mask) return;
-    unsigned choice = 0, minimum = 256;
-    for (unsigned col = 0; col < 4u + cr; ++col) {
-        /* The six check columns of CR 4/6 are 2,3,3,1,2,1. */
-        if (cr == 2u && ((0x67eu >> (2u * col)) & 3u) != check) continue;
-        for (unsigned i = 0; i < 8u; i += 2u) {
-            if (state->reliability[col][i] != mask) continue;
-            unsigned cost = state->reliability[col][i + 1u];
-            if (cost < minimum) {
-                minimum = cost;
-                choice = 1u << (3u + cr - col);
-            } else if (cost == minimum) choice = 0;
-        }
-    }
-    if (!choice) {
-        state->invalid_column = 1;
-        return;
-    }
-    if (choice >> cr)
-        for (unsigned m = mask; m; m &= m - 1u) ++state->corrected_bits;
-    for (unsigned j = 0; j < RX_SF; ++j)
-        if ((mask >> j) & 1u) acc[j] ^= choice;
-}
-
-static inline int use_column(void)
-{
-    return !rx->first && rx->has_crc && rx->cr <= 2u && current_erasures()->coherent == 2u;
-}
-
-#else
-#define use_column() 0
-#endif
-
-/* Header check, dewhitening and CRC: stores the frame or moves on to the
- * next candidate. */
-static RX_APP_CODE void pending_finish(void)
-{
-    unsigned h4, h5;
-    lora_header_check(rx->nib, &h4, &h5);
-    int header_ok = (unsigned)rx->nib[3] == h4 && (unsigned)rx->nib[4] == h5;
-
-    uint8_t seq[LORA_DEM_MAX_PAYLOAD];
-    lora_whitening_seq(seq, rx->plen);
-    uint8_t payload[LORA_DEM_MAX_PAYLOAD];
-    int crc_ok = read_payload(payload, seq);
-    if (rx->has_crc)
-        rx->saw_crc_header |= header_ok;
-#if LORA_CR1_ERASURES
-    int retry = rx->cr == 1u;
-#if LORA_RX_WEAK_CR1
-    /* LoRa XORs the final two data bytes into the high and low bytes
-     * of the CRC respectively. Two matching errors can cancel exactly.
-     * Paired parity failures invalidate this CRC even if hard and
-     * soft decisions agree. A patch elsewhere cannot verify the tail. */
-    if (retry && rx->has_crc && rx->plen >= 2u &&
-        paired_tail_errors(current_erasures()->tail_syndrome)) {
-        crc_ok = 0;
-        retry = 0;
-    }
-#endif
-#if LORA_RX_SOFT_FEC
-    if (rx->cr > 1u && rx->has_crc && rx->fec_sync_ok) {
-        const struct rx_erasures *state = current_erasures();
-        unsigned m = state->bad_tail;
-        retry = state->corrected_bits <= LORA_RX_FEC_BITS;
-        if (paired_tail_errors(m)) {
-            retry = 0;
-            /* CR 4/6 cannot disambiguate all single-bit errors.
-             * For 4/7 and 4/8 retain the soft disagreement check. */
-            if (LORA_RX_VERIFY_SUFFIX && (rx->cr == 2u || state->tail_unconfirmed))
-                crc_ok = 0;
-        }
-    }
-#endif
-#if LORA_RX_COHERENT
-    /* A single CRC decision on this grid. Any two suspect nibbles
-     * across the XOR-protected suffix are enough to reject it. */
-    if (use_column()) {
-        const struct rx_erasures *state = current_erasures();
-        unsigned m = state->bad_tail;
-        retry = 0;
-        if (state->invalid_column || state->corrected_bits > LORA_RX_FEC_BITS || (m & (m - 1u)))
-            crc_ok = 0;
-    }
-#endif
-#if LORA_RX_WEAK_CR1 && LORA_RX_SOFT_FEC && LORA_RX_COHERENT && LORA_RX_SHORT_TRACK
-    /* The hard and soft decisions disagree and both halves of the
-     * XOR suffix have syndrome errors. On CR 4/5 prefer an available
-     * clock-tracked reread. For CR 4/6 require at least three suspect
-     * nibbles on a magnitude-only grid. Leave edge branches alone. */
-    if (rx->has_crc && rx->cr <= 2u && fabsf(rx->fc) < 0.18f * RX_N &&
-        (uint32_t)(rx->t_app + 1u - rx->t_frame) <= 1u) {
-        const struct rx_erasures *state = current_erasures();
-        unsigned tail = rx->cr == 1u ? state->tail_syndrome : state->bad_tail;
-        if (state->tail_unconfirmed && (tail & 0x0fu) && (tail & 0xf0u)) {
-            unsigned more = tail & (tail - 1u);
-            int reread = rx->cr == 1u && rx->clock_tracking && rx->plen >= 12u && rx->plen < 24u &&
-                         rx->cand == 0u && !rx->short_retry && ring_holds(rx->t_app + RX_LEAD_CHIPS(packet_preamble()));
-            if (reread || (rx->cr == 2u && !state->coherent && (more & (more - 1u)))) {
-                crc_ok = 0;
-                retry = 0;
-            }
-        }
-    }
-#endif
-#if RX_PHASE_RETRY
-    /* A correction budget overflow can stop recording syndromes before
-     * the XOR suffix. Require complete evidence and a clean suffix on
-     * this grid. Do not search for a matching CRC. */
-    if (rx->cand == DC_RETRY) {
-        const struct rx_erasures *state = current_erasures();
-        if (state->bad_tail || state->tail_unconfirmed || state->corrected_bits > LORA_RX_FEC_BITS)
-            crc_ok = 0;
-        retry = 0;
-    }
-#endif
-#if RX_PHASE_RETRY
-    int review = !crc_ok && retry && rx->cr == 2u && dm.require_crc &&
-                 rx->fec_sync_ok && current_erasures()->corrected_bits >= 3u;
-#endif
-    if (header_ok && !crc_ok && retry)
-        crc_ok = try_erasures(payload, seq);
-#endif
-#if LORA_RX_SHORT_TRACK
-    /* A short frame may still drift by half a chip at SF8. Keep the
-     * original grid first and retry it with feedback only after CRC
-     * failure. Re-enter the pump between symbols, as for long frames. */
-    if (header_ok && !crc_ok && rx->has_crc && rx->clock_tracking &&
-        rx->plen >= 12u && rx->plen < 24u && rx->cand == 0u && !rx->short_retry &&
-        ring_holds(rx->t_app + RX_LEAD_CHIPS(packet_preamble()))) {
-        rx->short_retry = 1;
-        restart_symbols();
-        return;
-    }
-#endif
-    if (!(crc_ok && header_ok)) {
-        TRACE("  finish: crc_ok=%d header_ok=%d\n", crc_ok, header_ok);
-        candidate_fail();
-        return;
-    }
-
-    lora_result candidate;
-    memset(&candidate, 0, sizeof(candidate));
-    memcpy(candidate.payload, payload, rx->plen);
-    candidate.len = (uint8_t)rx->plen;
-    candidate.flags = (uint8_t)(LORA_RESULT_HEADER_OK | (rx->phase & 3u) << 2);
-    if (rx->has_crc)
-        candidate.flags |= LORA_RESULT_CRC_OK;
-    candidate.snr_db_q2 = (int16_t)lora_lrintf(rx->snr_db * 4.0f);
-    candidate.cfo_hz = (int32_t)lora_lrintf(rx->cfo_hz);
-#if LORA_SYNC_BERNIER && SPECTRAL_PHASE && defined(LORA_RX_CFO_BRANCH)
-    /* Up/down tones resolve carrier modulo BW/2. A validated payload
-     * identifies the timing branch. Use T = f - u on that branch even
-     * when the first grid rounded the carrier to the opposite edge. */
-    int32_t branch = 0;
-    if (rx->has_crc) {
-        int32_t offset = (int32_t)(rx->t_app - rx->t_frame);
-        int32_t half = (int32_t)RX_N / 2;
-        if (offset > half / 2 || offset < -half / 2)
-            branch = offset > 0 ? half : -half;
-        float carrier = lora_wrapf(rx->tone + rx->u + (float)branch, (float)RX_N);
-#if RX_OUTER_BAND
-        if (rx->opposite_phase)
-            carrier += carrier < 0.0f ? RX_N : -(float)RX_N;
-#endif
-        candidate.cfo_hz = (int32_t)lora_lrintf(carrier * (LIVE_BW_HZ / RX_N));
-    }
-#endif
-    candidate.quality_q4 = (uint16_t)(rx->quality * 16.0f + 0.5f);
-#if LORA_SYNC_BERNIER
-    candidate.start_chip = rx->t_frame;
-#if SPECTRAL_PHASE && defined(LORA_RX_CFO_BRANCH)
-    candidate.start_chip += (uint32_t)branch;
-#endif
-#if LORA_SPECTRAL_RX
-    if (rx->observed) {
-        /* Prefer a verified train to coarse observations inside preceding
-         * data. Preserve the sync instant, even for longer preambles. */
-        if (recent_boundary() && rx->lead >= dm.preamble) {
-            int32_t half = (int32_t)RX_N / 2;
-            uint32_t first = candidate.start_chip;
-            uint32_t observed = first + rx->observed_start - rx->t_grid;
-            if ((int32_t)(observed - dm.last_crc_end) < -half) {
-                int32_t gap = (int32_t)(first - dm.last_crc_end);
-                /* A partial long train after the boundary is also
-                 * consistent with overlapping transmitters. */
-                if (gap >= -half && (rx->lead == dm.preamble || gap < half))
-                    rx->observed_start = rx->t_grid;
-                else {
-                    uint32_t extra = (rx->lead - dm.preamble) * RX_N;
-                    int32_t nominal = (int32_t)(first + extra - dm.last_crc_end);
-                    if (nominal >= -half && nominal < half)
-                        rx->observed_start = rx->t_grid + extra;
-                }
-            }
-        }
-        candidate.start_chip += rx->observed_start - rx->t_grid;
-    }
-#endif
-#else
-    candidate.start_chip = rx->t_app;
-#endif
-    if (!rx->has_crc) {
-        /* Without a payload CRC a wrong phase/lambda can still produce a
-         * header-valid frame. Decode every candidate and keep the one with
-         * the strongest aggregate symbol peak. */
-        if (rx->saved_kind == SAVE_NONE || rx->cand_score > rx->best_cand_score) {
-            rx->saved_frame = candidate;
-            rx->saved_end = candidate_end();
-            rx->best_cand_score = rx->cand_score;
-            rx->best_no_crc_header_score = rx->header_score;
-            rx->best_no_crc_symbols = rx->sym_i;
-            rx->saved_kind = SAVE_NO_CRC;
-        }
-        candidate_fail();
-        return;
-    }
-#if RX_PHASE_RETRY
-    /* Several CR 4/6 bit repairs can form a different CRC-valid word.
-     * Prefer one centered read without soft patches on the same short
-     * frame. Keep the original result if the reread cannot confirm a
-     * frame. Never iterate over alternate payloads to satisfy the CRC. */
-    if (review && rx->cand != PREFIX_RETRY && rx->plen < 24u && !rx->fixed_clock &&
-        !spectral_work.probe_count &&
-        ring_holds(rx->other_sfd)) {
-        rx->saved_frame = candidate;
-        rx->saved_end = candidate_end();
-        rx->saved_kind = SAVE_REPAIRED;
-        rx->stage = P_DC_CHECK;
-        return;
-    }
-#endif
-    commit_result(&candidate, candidate_end());
-    TRACE("lora: decoded %u bytes, phase %u\n", rx->plen, rx->phase);
-}
 
 #if SPECTRAL_PHASE
 /* Interpolate the two half-chip phases on this packet's clock. Over one
@@ -3460,38 +2498,6 @@ static const int8_t *clock_window(uint32_t at, unsigned phase, int fraction)
     return corrected;
 }
 
-/* The decoded upchirp has a known frequency wrap. Consecutive projections
- * on either side measure the remaining tone error. The phase discontinuity
- * between sides, after removing that tone, measures the timing error. */
-static int clock_projection(const int8_t *samples, unsigned bin, unsigned start, float *re, float *im)
-{
-    const unsigned block = RX_N / 8u;
-    int32_t pr = 0, pi = 0, energy = 0;
-    for (unsigned j = start; j < start + block; j++) {
-        int32_t a = samples[2u * j], q = samples[2u * j + 1u];
-        int32_t c = RX_ROT_Q15(rx)[2u * j], d = RX_ROT_Q15(rx)[2u * j + 1u];
-        int32_t rr = (a * c - q * d) >> 12, ri = (a * d + q * c) >> 12;
-        unsigned index = RX_BIN(bin * j);
-        const int16_t *tw = RX_DSP.q_tw[index & (RX_N / 2u - 1u)];
-        int32_t tr = rr * tw[0] - ri * tw[1], ti = rr * tw[1] + ri * tw[0];
-        int sign = index < RX_N / 2u ? 1 : -1;
-        pr += sign * (tr >> 12);
-        pi += sign * (ti >> 12);
-        energy += rr * rr + ri * ri;
-    }
-    *re = (float)pr;
-    *im = (float)pi;
-    /* A single projection's coherence is unreliable at the SNR at which
-     * a full-symbol FFT still resolves a bin. The loop limits within-symbol
-     * tone error and averages successive phase observations. */
-    return energy != 0;
-}
-
-static float phase_difference(float ar, float ai, float br, float bi)
-{
-    return atan2f(bi * ar - br * ai, br * ar + bi * ai) * (1.0f / (2.0f * (float)M_PI));
-}
-
 static inline float clock_limit(float value, float limit)
 {
     if (value > limit)
@@ -3501,91 +2507,7 @@ static inline float clock_limit(float value, float limit)
     return value;
 }
 
-static void track_payload_clock(const int8_t *samples, unsigned bin, float correction)
-{
-    const unsigned block = RX_N / 8u, guard = RX_N / 16u;
-    unsigned wrap = RX_N - RX_BIN(bin - rx->symoff);
-    unsigned left = wrap >= RX_N / 2u;
-    unsigned first = left ? guard : wrap + guard;
-    unsigned last = (left ? wrap : RX_N) - guard - block;
-    float ar, ai, br, bi;
-    if (!clock_projection(samples, bin, first, &ar, &ai) ||
-        !clock_projection(samples, bin, last, &br, &bi))
-        return;
-    float tone = phase_difference(ar, ai, br, bi) * (float)RX_N / (float)(last - first);
-    if (fabsf(tone) >= 0.49f)
-        return;
-    float error = tone + rx->clock_rot - correction;
-    /* SF6 has only eight samples per projection. On the outer carrier
-     * branch their noisy phase estimates can drive the loop off a long
-     * packet. Reduce loop gains there, retaining independent estimates
-     * of the tone and sampling clock. symoff is the selected FFT bin. */
-    int outer_sf6 = 0;
-#if defined(ESPDR_STANDARD_PHY) && defined(LORA_RX_CFO_BRANCH)
-    outer_sf6 = RX_SF == 6 && bandwidth_hz == NBLORA_BW_DEFAULT &&
-                rx->symoff > RX_N / 4u && rx->symoff < 3u * RX_N / 4u;
 #endif
-    rx->tone_adjust += (outer_sf6 ? 0.12f : 0.24f) * error;
-    rx->tone_rate = clock_limit(rx->tone_rate + (outer_sf6 ? 0.002f : 0.012f) * error, 0.034f);
-
-    if (wrap >= block + 2u * guard && wrap <= RX_N - block - 2u * guard) {
-        unsigned other = left ? RX_N - guard - block : guard;
-        float re, im;
-        if (clock_projection(samples, bin, other, &re, &im)) {
-            int distance = (int)other - (int)first;
-            float jump = lora_wrapf(phase_difference(ar, ai, re, im) - tone * ((float)distance / RX_N), 1.0f);
-            float error = left ? jump : -jump;
-            rx->timing_adjust += (outer_sf6 ? 0.10f : 0.21f) * error;
-            float gain = outer_sf6 ? 0.25f * CLOCK_TIMING_GAIN : CLOCK_TIMING_GAIN;
-            float rate = rx->clock_delay + rx->timing_rate + gain * error;
-            rx->timing_rate = clock_limit(rate, CLOCK_RANGE) - rx->clock_delay;
-            TRACE("loop sym %u: tone %+.3f rate %+.4f | jump %+.3f timing %+.3f chips, rate %+.4f\n",
-                  rx->sym_i, tone, rx->tone_rate, error, rx->timing_adjust, rx->timing_rate);
-        }
-    }
-}
-#endif
-
-struct symbol_window {
-    uint32_t at, oldest;
-    unsigned phase, extra;
-#if SPECTRAL_PHASE
-    int position, fraction;
-    unsigned use_clock;
-#endif
-};
-
-static inline struct symbol_window symbol_window(void)
-{
-    struct symbol_window w = {
-        .at = rx->t_app + RX_LEAD_CHIPS(packet_preamble()) + rx->sym_i * RX_N,
-        .phase = rx->phase,
-    };
-#if SPECTRAL_PHASE
-    w.use_clock = rx->clock_tracking && (rx->clock_high_confidence || (!rx->first && rx->has_crc));
-#if RX_PHASE_RETRY
-    if (rx->cand >= ALIGNED_RETRY)
-        w.use_clock = 1;
-#endif
-    if (w.use_clock) {
-        w.position = lora_lrintf(2048.0f * (rx->clock_delay * (float)rx->sym_i + rx->timing_adjust));
-        int ticks = (int)w.phase + (w.position >> 10);
-        w.at += (uint32_t)(ticks >> 1);
-        w.phase = (unsigned)ticks & 1u;
-        w.fraction = w.position & 1023;
-        if (w.fraction < 16)
-            w.fraction = 0;
-        w.extra = w.fraction != 0;
-    }
-#endif
-    w.oldest = w.at - (w.extra && w.phase == 0u);
-    return w;
-}
-
-static inline int symbol_window_ready(struct symbol_window w)
-{
-    return (int32_t)(dm.write_abs - w.at) >= (int32_t)(RX_N + w.extra);
-}
 
 #if LORA_RX_IMPULSE
 /* Leave shared history intact. Each payload retry has its own running
@@ -3658,76 +2580,6 @@ static RX_APP_CODE const int8_t *weight_impulses(const int8_t *samples, unsigned
 }
 #endif
 
-#if LORA_RX_COHERENT
-static inline struct rx_vector phase_product(struct rx_vector a, struct rx_vector b)
-{
-    return (struct rx_vector){a.x * b.x - a.y * b.y, a.y * b.x + a.x * b.y};
-}
-
-static inline struct rx_vector phase_unit(float x, float y)
-{
-    float norm = x * x + y * y;
-    if (norm < 1e-12f)
-        return (struct rx_vector){1.0f, 0.0f};
-    float inv = 1.0f / sqrtf(norm);
-    return (struct rx_vector){x * inv, y * inv};
-}
-
-/* Fit a local oscillator to the phase of successive hard FFT peaks.
- * The header initializes the loop. Never use revised decisions to steer
- * it. The original loop leaves the suffix alone. The joint retry
- * also projects the suffix and applies its own syndrome checks. */
-static RX_APP_CODE unsigned phase_window(const int8_t *samples, struct symbol_window w)
-{
-    struct rx_erasures *state = current_erasures();
-    int16_t *bins = spectral_work.phase_bins;
-    unsigned k = window_samples(samples, RX_DOWN, rx->rot, NULL, RX_N, bins);
-    struct rx_vector obs = phase_unit(bins[2u * k], bins[2u * k + 1u]);
-    if (!rx->sym_i) {
-        float initial = rx->fc;
-#if RX_PHASE_RETRY
-        if (rx->cand == PHASE_RETRY || (rx->cand == ALIGNED_RETRY && rx->phase_cfo_known))
-            initial = rx->phase_cfo;
-#endif
-        lora_cossin(2.0f * (float)M_PI * lora_wrapf(initial, 1.0f), &state->advance.x, &state->advance.y);
-        state->phase = obs;
-        state->lock = 0.0f;
-        return k;
-    }
-    struct rx_vector pred = phase_product(state->phase, state->advance);
-    /* Undo the fractional-bin rotation and the shift of the sampling
-     * instant for the loop, then project in the original FFT coordinates. */
-    struct rx_vector rot;
-    float angle = (float)M_PI * (rx->clock_rot - w.position * rx->fc / (1024.0f * RX_N));
-    lora_cossin(angle, &rot.x, &rot.y);
-    obs = phase_product(obs, rot);
-    float dot = obs.x * pred.x + obs.y * pred.y;
-    float cross = obs.y * pred.x - obs.x * pred.y;
-    if (!rx->first && rx->has_crc && state->lock > 0.4f &&
-        (state->coherent == 2u || rx->nib_len + RX_SF <= 1u + 2u * rx->plen)) {
-        struct rx_vector ref = phase_product(pred, (struct rx_vector){rot.x, -rot.y});
-        float peak = 0.0f;
-        for (unsigned j = 0; j < RX_N; ++j) {
-            float proj = ref.x * bins[2u * j] + ref.y * bins[2u * j + 1u];
-            float value = 0.3f * mag[j] + (proj > 0.0f ? 0.7f * proj * proj : 0.0f);
-            mag[j] = value;
-            if (value > peak) {
-                peak = value;
-                k = j;
-            }
-        }
-    }
-    float gain = rx->sym_i == 1u && fabsf(dot) < 0.15f ? 0.25f : 0.10f;
-    struct rx_vector delta = {1.0f - gain + gain * dot, gain * cross};
-    struct rx_vector next = phase_product(state->advance, delta);
-    state->advance = phase_unit(next.x, next.y);
-    state->phase = phase_unit(0.52f * pred.x + 0.48f * obs.x, 0.52f * pred.y + 0.48f * obs.y);
-    state->lock = 0.72f * state->lock + 0.28f * dot;
-    return k;
-}
-#endif
-
-
 #if RX_PHASE_RETRY
 /* Local centering only on the final retry, after burst weighting.
  * The original ring and the other candidate clocks remain untouched. */
@@ -3747,409 +2599,7 @@ static RX_APP_CODE const int8_t *center_symbol(const int8_t *samples)
     return dst;
 }
 
-/* Remove a drifting carrier leak before suppressing impulsive blocks.
- * Seed each I/Q mean from the first symbol and follow it with a 1/32
- * update per chip. The accumulator fits in signed Q5 for any CS8 input.
- * clock_window may already have written the input to the same scratch. */
-static RX_APP_CODE const int8_t *track_dc(const int8_t *samples)
-{
-    int8_t *dst = spectral_work.clock_corrected;
-    for (unsigned h = 0; h < 2; ++h) {
-        int mean = 0;
-        if (rx->sym_i) {
-            mean = rx->dc_q5[h];
-        } else {
-            for (unsigned i = h; i < 2u * RX_N; i += 2u)
-                mean += samples[i];
-            mean = mean * 32 / (int)RX_N;
-        }
-        for (unsigned i = h; i < 2u * RX_N; i += 2u) {
-            int v = samples[i] - ((mean + 16) >> 5);
-            mean += v;
-            dst[i] = (int8_t)(v > 126 ? 126 : v < -126 ? -126 : v);
-        }
-        rx->dc_q5[h] = mean;
-    }
-    return dst;
-}
-
-/* A wrong SFD bin can still decode a CRC frame with a large frequency
- * error. Check the same bin on the other downchirp in a separate pump
- * step. Never start a retry with an old window or queued search work. */
-static RX_APP_CODE int phase_check_step(void)
-{
-    if (!spectral_work.probe_count && ring_holds(rx->other_sfd) &&
-        (int32_t)(dm.write_abs - (rx->other_sfd + RX_N)) >= 0) {
-        window_near(dm.ring[rx->sfd_phase], rx->other_sfd, RX_UP, NULL, NULL, rx->sfd_bin);
-        float noise = lora_median_power(mag, RX_N) + 1e-12f;
-        float power = mag[rx->sfd_bin];
-        if (power >= 3.0f * noise) {
-            /* At low SNR the wrong SFD branch can still pass CRC.
-             * Require the exact bin on the other chirp to clear both
-             * the noise floor and the strongest competing peak. */
-            if (rx->stage == P_DC_CHECK) {
-                float peak = 0.0f;
-                for (unsigned i = 0; i < RX_N; ++i)
-                    if (mag[i] > peak) peak = mag[i];
-                rx->aligned_retry_ok = power >= 5.0f * noise && power >= 0.6f * peak;
-            }
-            rx->cand = rx->stage == P_DC_CHECK ? DC_RETRY : PHASE_RETRY;
-            restart_symbols();
-            return 1;
-        }
-    }
-    detection_failed();
-    return 1;
-}
 #endif
-
-/* One payload symbol; 0 while its window is not in the ring yet. */
-static RX_APP_CODE int symbol_step(void)
-{
-    unsigned cwl = rx->first ? 8u : 4u + rx->cr;
-    struct symbol_window w = symbol_window();
-    if (!symbol_window_ready(w))
-        return 0;
-    if (!ring_holds(w.oldest)) {
-        /* The current retry cannot complete, but an earlier candidate may
-         * already have read the entire frame. A validated header claiming
-         * a CRC always takes precedence over an unchecked payload. */
-        if (rx->saved_kind == SAVE_REPAIRED ||
-            (rx->saved_kind == SAVE_NO_CRC && !rx->saw_crc_header)) {
-            TRACE("lora: keeping completed candidate after ring overwrite\n");
-            commit_result(&rx->saved_frame, rx->saved_end);
-        } else {
-            frame_lost();
-        }
-        return 1;
-    }
-#if SPECTRAL_PHASE
-    float correction = w.use_clock ? rx->clock_up * ((float)rx->sym_i + rx->clock_ref) +
-                                     rx->tone_adjust + (float)w.position / 2048.0f : 0.0f;
-    if (fabsf(correction - rx->clock_rot) >= 0.0625f) {
-        /* Give the live capture pump a chance to service a bank switch
-         * between rebuilding the rotation and executing the payload FFT. */
-        rx->clock_rot = correction;
-        rot_build(rx->lam + correction);
-        return 1;
-    }
-    const int8_t *samples = clock_window(w.at, w.phase, w.fraction);
-#if LORA_RX_IMPULSE
-    int alternate = rx->cand == 1u || rx->fixed_clock;
-#if LORA_RX_SHORT_TRACK
-    alternate |= !rx->cand && rx->short_retry;
-#endif
-#if LORA_RX_COHERENT
-    alternate |= current_erasures()->coherent;
-#endif
-    /* Once a CRC header is known, preserve its timing alternatives. */
-    int retry_header = rx->first && rx->cand == 1u && dm.require_crc &&
-                       !rx->saw_crc_header && !rx->fixed_clock;
-#if RX_PHASE_RETRY
-    if (rx->cand >= TRACK_DC_RETRY)
-        samples = weight_impulses(track_dc(samples), &rx->impulse_floor);
-    else if (rx->cand == DC_RETRY)
-        samples = center_symbol(weight_impulses(samples, &rx->impulse_floor));
-    else
-#endif
-    if (retry_header || (alternate && !rx->first && rx->has_crc))
-        samples = weight_impulses(samples, &rx->impulse_floor);
-#endif
-    unsigned k;
-#if LORA_RX_COHERENT
-    if (current_erasures()->coherent) {
-        /* phase_bins aliases the seam buffers. Keep samples valid for
-         * the subsequent clock update even when the ring wrapped. */
-        if (samples == win_gather) {
-            memcpy(spectral_work.clock_corrected, samples, 2u * RX_N);
-            samples = spectral_work.clock_corrected;
-        }
-        k = phase_window(samples, w);
-    } else
-#endif
-        k = window_samples(samples, RX_DOWN, rx->rot, NULL, RX_N, NULL);
-    int track = rx->plen >= 24u;
-#if LORA_RX_SHORT_TRACK
-    track |= rx->short_retry && !rx->cand;
-#endif
-    if (w.use_clock && !rx->first && track) {
-        if (!(rx->sym_i & 1u))
-            track_payload_clock(samples, k, correction);
-        rx->timing_adjust += rx->timing_rate;
-        rx->tone_adjust += rx->tone_rate;
-    }
-#else
-    unsigned k = window(dm.ring[w.phase], w.at, RX_DOWN, rx->rot);
-#endif
-#if LORA_RX_SOFT_FEC
-    int soft_header = rx->first && dm.require_crc && rx->fec_sync_ok && !rx->saw_crc_header && rx->cand == 1u;
-    if (soft_header)
-        k = measure_header(rx->collected);
-#endif
-    /* A CRC-valid candidate needs no score. Only rank frames with no CRC. */
-    if ((!dm.require_crc && (rx->first || !rx->has_crc))
-#if LORA_SPECTRAL_RX
-        || (rx->first && rx->cand <= 1u)
-#endif
-    )
-        rx->cand_score += peak_ratio(k);
-#if LORA_SYNC_BERNIER
-    /* the carrier offset, integer part included, is off the value */
-    int s = (int)RX_BIN(k - rx->symoff);
-#elif LORA_SYMBOL_ARGMAX
-    int s = (int)k;
-#else
-    float pos = lora_peak_position(mag, k, RX_N);
-    int s = (int)lora_lrintf(pos) % RX_N;
-    if (s < 0)
-        s += RX_N;
-#endif
-#if LORA_SOFT_CR1
-#if LORA_RX_COHERENT
-    if (use_column())
-        column_peaks(rx->collected);
-    else
-#endif
-    if (!rx->first && rx->cr == 1u && rx->has_crc) {
-#if LORA_CR1_ERASURES
-        if (can_record_erasure())
-            measure_cr1_symbol(rx->collected, mag[k]);
-#endif
-        unsigned gray = RX_BIN((unsigned)s - 1u);
-        gray ^= gray >> 1;
-        const float inv_peak = 1.0f / (mag[k] + 1e-12f);
-        for (int delta = -1; delta <= 1; delta += 2) {
-            unsigned other = RX_BIN(s + delta - 1);
-            other ^= other >> 1;
-            /* Adjacent bins differ by one Gray bit. Follow that bit
-             * through the diagonal deinterleaver into its parity row. */
-            unsigned bit = (unsigned)__builtin_ctz(gray ^ other);
-            unsigned row = (rx->collected + bit) % RX_SF;
-            unsigned bin = RX_BIN((int)k + delta);
-            float ratio = mag[bin] * inv_peak;
-            if (ratio > rx->soft_ratio[row]) {
-                rx->soft_ratio[row] = ratio;
-                rx->soft_bit[row] = 1u << (cwl - 1u - rx->collected);
-            }
-        }
-    }
-#endif
-#if LORA_RX_SOFT_FEC
-    if (!use_column() && !rx->first && rx->cr > 1u && rx->has_crc && rx->fec_sync_ok &&
-        current_erasures()->corrected_bits <= LORA_RX_FEC_BITS)
-        measure_fec_symbol(rx->collected, k);
-#endif
-    rx->syms_acc[rx->collected++] = (unsigned)s;
-    rx->sym_i++;
-    if (rx->collected < cwl)
-        return 1;
-
-    /* block complete: Gray descramble, diagonal deinterleave, Hamming */
-    unsigned rows = rx->first ? LORA_HEADER_ROWS(RX_SF) : RX_SF;
-    unsigned acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    for (unsigned i = 0; i < cwl; i++) {
-        unsigned g = RX_BIN(rx->syms_acc[i] - 1u);
-        g ^= g >> 1;
-        for (unsigned j = 0; j < rows; j++) {
-            unsigned bit = (g >> (RX_SF - 1u - j)) & 1u;
-            unsigned r = (i + rows - 1u - j) % rows;
-            acc[r] = (acc[r] << 1) | bit;
-        }
-    }
-#if LORA_SOFT_CR1
-#if LORA_RX_COHERENT
-    if (use_column())
-        repair_column(acc);
-    else
-#endif
-    if (!rx->first && rx->cr == 1u && rx->has_crc) {
-#if LORA_CR1_ERASURES
-        struct rx_erasures *state = current_erasures();
-        unsigned erased = 0;
-#if LORA_RX_WEAK_CR1
-        unsigned weak = 0;
-#endif
-        uint32_t delta = 0;
-        /* A broadband burst raises the total power without putting most of
-         * it in one bin. In a five-symbol block require a 6 dB excess over
-         * the mean of the other four, and a peak below one sixth of total. */
-        if (can_record_erasure() && state->loudest > state->total - state->loudest &&
-            6.0f * state->peak < state->loudest)
-            erased = 1u << (cwl - 1u - state->symbol);
-#if LORA_RX_WEAK_CR1
-        /* Do not change the two bytes XORed into the CRC, or the CRC
-         * itself. Leave the original burst hypothesis in priority. */
-        else if (can_record_erasure() && !state->count && state->weak_count < RX_ERASURE_PATCHES &&
-                 rx->nib_len + RX_SF <= 1u + 2u * rx->plen &&
-                 RX_N * state->weakest_peak < 10.0f * state->weakest_energy) {
-            unsigned pos = state->weakest;
-            unsigned syndrome = 0;
-            for (unsigned j = 0; j < rows; ++j)
-                syndrome |= (unsigned)__builtin_parity(acc[j]) << j;
-            unsigned cost = 256;
-            for (unsigned j = 0; j < 5; ++j)
-                for (unsigned k = 0; k < 3; ++k)
-                    if (state->flip[j][k] == syndrome && state->loss[j][k] < cost) {
-                        pos = j;
-                        cost = state->loss[j][k];
-                    }
-            erased = 1u << (cwl - 1u - pos);
-            weak = 1;
-        }
-#endif
-#endif
-        for (unsigned j = 0; j < rows; j++) {
-            unsigned parity = acc[j] ^ (acc[j] >> 4);
-            parity ^= parity >> 2;
-            parity ^= parity >> 1;
-            if (parity & 1u) {
-                acc[j] ^= rx->soft_bit[j];
-#if LORA_CR1_ERASURES
-                /* The last two payload bytes enter the wire CRC by XOR.
-                 * Require them and the CRC bytes to agree with the hard
-                 * decisions before using this CRC to validate a repair. */
-                if (rx->nib_len + j >= 1u + 2u * rx->plen &&
-                    lora_hamming_decode(rx->soft_bit[j], 1u))
-                    state->tail_unconfirmed = 1u;
-#if LORA_RX_WEAK_CR1
-                unsigned row = rx->nib_len + j;
-                unsigned first = 1u + 2u * rx->plen;
-                if (row >= first && row - first < 8u)
-                    state->tail_syndrome |= 1u << (row - first);
-#endif
-                if (erased)
-                    delta |= (uint32_t)lora_hamming_decode(erased ^ rx->soft_bit[j], 1u) << (4u * j);
-#endif
-            }
-        }
-#if LORA_CR1_ERASURES
-        if (delta) {
-            struct rx_erasure_patch patch = { delta, (uint16_t)rx->nib_len };
-#if LORA_RX_WEAK_CR1
-            if (weak)
-                state->weak[state->weak_count++] = patch;
-            else
-#endif
-                state->patches[state->count++] = patch;
-        }
-#endif
-    }
-    memset(rx->soft_ratio, 0, sizeof(rx->soft_ratio));
-    memset(rx->soft_bit, 0, sizeof(rx->soft_bit));
-#endif
-    for (unsigned j = 0; j < rows; j++) {
-        unsigned nib = lora_hamming_decode(acc[j], rx->first ? 4u : rx->cr);
-#if LORA_RX_SOFT_FEC
-        if (soft_header && fec_word(nib, 4u) != acc[j])
-            nib = soft_word(acc[j], nib, 4u, current_erasures()->reliability[j]);
-#endif
-        rx->nib[rx->nib_len++] = (uint8_t)nib;
-    }
-#if LORA_RX_SOFT_FEC
-    if (!use_column() && !rx->first && rx->cr > 1u && rx->has_crc && rx->fec_sync_ok &&
-        current_erasures()->corrected_bits <= LORA_RX_FEC_BITS)
-        record_fec_block(acc, rx->nib_len - rows);
-#endif
-    rx->collected = 0;
-    if (rx->first) {
-        rx->plen = (unsigned)((rx->nib[0] << 4) | rx->nib[1]);
-        rx->cr = LORA_CR_OF_NIB2(rx->nib[2]);
-        rx->has_crc = rx->nib[2] & 1u;
-        rx->header_score = rx->cand_score;
-        unsigned require_crc = dm.require_crc;
-#if LORA_SPECTRAL_RX
-        require_crc |= rx->weak_downchirp;
-#if SPECTRAL_PHASE
-        require_crc |= rx->fixed_clock;
-#endif
-#endif
-        if (rx->cr < 1u || rx->cr > 4u || rx->plen == 0u ||
-            (require_crc && !rx->has_crc)) {
-            candidate_fail();
-            return 1;
-        }
-#if !LORA_NO_HEADER_ABORT
-        /* the header parities are independent redundancy: a candidate that
-         * fails them can never be accepted, so spare its payload windows */
-        unsigned h4, h5;
-        lora_header_check(rx->nib, &h4, &h5);
-        if ((unsigned)rx->nib[3] != h4 || (unsigned)rx->nib[4] != h5) {
-            candidate_fail();
-            return 1;
-        }
-        rx->saw_crc_header |= rx->has_crc;
-#endif
-        TRACE("  header at candidate %u: len %u, cr %u, crc %u, score %.2f\n",
-              rx->cand, rx->plen, rx->cr, rx->has_crc, rx->header_score);
-        rx->need = 5u + 2u * rx->plen + (rx->has_crc ? 4u : 0u);
-        unsigned symbols = 8u + (4u + rx->cr) * ((rx->need - rows + RX_SF - 1u) / RX_SF);
-        /* A weaker no-CRC header cannot displace a completed frame by
-         * claiming symbols beyond its end. CRC candidates keep priority. */
-        if (!rx->has_crc && rx->saved_kind == SAVE_NO_CRC && symbols > rx->best_no_crc_symbols &&
-            rx->header_score <= rx->best_no_crc_header_score) {
-            candidate_fail();
-            return 1;
-        }
-#if LORA_SPECTRAL_RX
-        /* Full-frame retry is impossible once the header has left the ring.
-         * Compare the two sampling phases while their headers are available. */
-        unsigned header = (rx->plen << 4) | (rx->cr << 1) | rx->has_crc;
-        if (rx->phase_probe == PHASE_PROBE_OTHER) {
-            /* A corrupted length can keep both slots busy past the next
-             * preamble. Allow a shorter, stronger second header when
-             * both phases agree on CR and require a payload CRC. */
-            int shorter = LORA_RX_PHASE_LENGTH && rx->has_crc &&
-                          (header & 15u) == (rx->phase_probe_header & 15u) &&
-                          header < rx->phase_probe_header && rx->header_score >= 64.0f;
-            if ((!shorter && header != rx->phase_probe_header) ||
-                rx->header_score < rx->phase_probe_score * 1.05f) {
-                rx->phase_probe = PHASE_PROBE_DONE;
-                rx->cand = 0;
-                restart_symbols();
-                return 1;
-            }
-            rx->phase_probe = PHASE_PROBE_DONE;
-        } else if (rx->phase_probe == PHASE_PROBE_IDLE && rx->cand == 0u &&
-                   (symbols + 8u) * RX_N >= RX_HISTORY_CHIPS) {
-            rx->phase_probe = PHASE_PROBE_OTHER;
-            rx->phase_probe_header = header;
-            rx->phase_probe_score = rx->header_score;
-            rx->cand = 1u;
-            restart_symbols();
-            return 1;
-        }
-#endif
-#if RX_PHASE_RETRY
-        /* Preserve an earlier checked header. A first header found only
-         * after centering must fit within the replay history. */
-        if (rx->cand >= PHASE_RETRY &&
-            (rx->phase_probe_header ? header != rx->phase_probe_header :
-                                      (symbols + 8u) * RX_N >= RX_HISTORY_CHIPS)) {
-            detection_failed();
-            return 1;
-        }
-        rx->phase_probe_header = header;
-#endif
-        rx->first = 0;
-#if SPECTRAL_PHASE
-        if (rx->clock_tracking && !rx->clock_high_confidence && rx->has_crc && rx->plen >= 24u) {
-            /* Keep the rotation used for the validated header. An uncertain
-             * preamble fit contributes a rate from the first data symbol. */
-            float index = (float)rx->sym_i;
-            rx->tone_adjust = -rx->clock_up * (index + rx->clock_ref) - rx->clock_delay * index;
-        }
-        reserve_fixed_clock();
-#endif
-    } else {
-#if SPECTRAL_PHASE
-        if (rx->sym_i <= 24u)
-            reserve_fixed_clock();
-#endif
-        if (rx->nib_len >= rx->need)
-            pending_finish();
-    }
-    return 1;
-}
 
 #if LORA_SPECTRAL_RX
 /* Weight sync evidence on the decoder core, independently of the payload.
@@ -4160,8 +2610,7 @@ static RX_APP_CODE unsigned sync_window(const int8_t *ring, uint32_t at, const r
 {
 #if LORA_RX_IMPULSE
     const int8_t *samples = history_samples(ring, at, RX_N, win_gather);
-    if (dm.require_crc)
-        samples = weight_impulses(samples, NULL);
+    samples = weight_impulses(samples, NULL);
 #if RX_PAIR_RETRY
     if (DEFERRED_PAIR)
         samples = center_symbol(samples);
@@ -4215,7 +2664,6 @@ static RX_APP_CODE int confirm_sf6_sync(void)
 }
 #endif
 
-
 /* Search for the configured sync word on the grid of this preamble line.
  * Once both symbols match, go back over the contiguous upchirps. The
  * distance to the SFD depends only on what was visible in this capture. */
@@ -4256,7 +2704,7 @@ static RX_APP_CODE int find_sync_step(void)
     }
     /* The longest transform has enough processing gain for the original
      * timing search. Avoid changing its carrier estimate on weak locks. */
-    const int weak_search = LORA_RX_JOINT_SYNC && dm.require_crc && RX_SF < 8;
+    const int weak_search = LORA_RX_JOINT_SYNC && RX_SF < 8;
     const float search = weak_search ? (RX_SF == 6 && !LORA_RX_REFINE_SYNC ? 5.0f : 4.0f) : SPECTRAL_SYNC_SEARCH_POWER;
     if (rx->observed && rx->sync_previous && powers[2] >= search * median &&
         (!symbols[1] || powers[2] > powers[0])) {
@@ -4265,7 +2713,7 @@ static RX_APP_CODE int find_sync_step(void)
         return 1;
     }
 #if LORA_RX_SYNC_TAIL
-    if ((RX_SF == 6 || RX_PAIR_RETRY) && dm.require_crc && symbols[0] && symbols[1]) {
+    if ((RX_SF == 6 || RX_PAIR_RETRY) && symbols[0] && symbols[1]) {
         float second = powers[2] / median;
         float line = powers[0] / median;
         float sum = rx->probe_sync.sync + second;
@@ -4343,7 +2791,7 @@ static RX_APP_CODE int scanback_step(void)
     /* Use impulse suppression to recover the minimum pair only. Once
      * the expected preamble is complete, an impulsive boundary can be
      * the preceding frame. Never extend the clock fit across it. */
-    if (dm.require_crc && rx->lead >= dm.preamble) {
+    if (rx->lead >= dm.preamble) {
         const int8_t *p = history_samples(dm.ring[0], w, RX_N, win_gather);
         if (weight_impulses(p, NULL) != p) {
             rx->stage = P_AFTER_SCAN;
@@ -4354,13 +2802,13 @@ static RX_APP_CODE int scanback_step(void)
     unsigned k = rx->lead < 2u ? sync_window(dm.ring[0], w, RX_DOWN, 0, 0, preamble_hint(w)) :
                                 window_near(dm.ring[0], w, RX_DOWN, 0, 0, preamble_hint(w));
     float noise = preamble_noise_floor(lora_median_power(mag, RX_N) + 1e-12f);
-    float required = LORA_RX_JOINT_SYNC && dm.require_crc && RX_SF < 8 && rx->lead < 3u ?
+    float required = LORA_RX_JOINT_SYNC && RX_SF < 8 && rx->lead < 3u ?
                      (LORA_RX_REFINE_SYNC && RX_SF == 6 ? 4.0f : 5.0f) : SPECTRAL_SCANBACK_POWER;
 #if LORA_RX_JOINT_SYNC
     /* A burst can hide the end of a train that was already observed
      * further back. Bridge only the two windows needed for timing.
      * The sync word, header and mandatory payload CRC still have to pass. */
-    if (dm.require_crc && RX_SF >= 7 && rx->observed >= 3u && rx->lead < 2u &&
+    if (RX_SF >= 7 && rx->observed >= 3u && rx->lead < 2u &&
         mag[k] <= required * noise) {
         rx->bridged = 1u;
         required = 3.0f;
@@ -4506,7 +2954,7 @@ static RX_APP_CODE int sfd_step(void)
      * sync verification. The second spectrum aliases window_seam, so
      * gather across the ring boundary into a separate interpolation
      * buffer. The half-window frequency fit still needs its input. */
-    int pair = RX_SF == 6 && dm.require_crc && rx->lead >= 2u && rx->snr_db < 0.0f;
+    int pair = RX_SF == 6 && rx->lead >= 2u && rx->snr_db < 0.0f;
     int16_t *bins = pair ? (rx->sfd_symbol ? spectral_work.phase_bins : rx->rot) : NULL;
     const int8_t *samples = history_samples(dm.ring[0], sfd, RX_N, spectral_work.clock_corrected);
 #if LORA_RX_IMPULSE
@@ -4531,7 +2979,7 @@ static RX_APP_CODE int sfd_step(void)
     float required = rx->sfd_symbol ? SPECTRAL_SFD_RETRY_POWER : SPECTRAL_SFD_FIRST_POWER;
 #if LORA_RX_JOINT_SYNC
     /* A weak retry needs support at the same bin on the first downchirp. */
-    if ((RX_SF == 7 || (LORA_RX_REFINE_SYNC && RX_SF == 6)) && dm.require_crc &&
+    if ((RX_SF == 7 || (LORA_RX_REFINE_SYNC && RX_SF == 6)) &&
         rx->lead >= 3u && mag[k] < required * noise) {
         if (!rx->sfd_symbol)
             rx->sfd_bin = k;
@@ -4809,7 +3257,7 @@ static RX_APP_CODE int sfd2_step(void)
 #if LORA_SPECTRAL_RX
 #if LORA_RX_SYNC_TAIL && LORA_RX_COHERENT
     /* Do not let a weak sync rescue promote an unrelated SFD peak. */
-    if (RX_SF == 6 && dm.require_crc && rx->snr_db < 0.0f)
+    if (RX_SF == 6 && rx->snr_db < 0.0f)
         rx->probe_sync.aligned_sfd = mag[k] >= 8.0f * (lora_median_power(mag, RX_N) + 1e-12f);
 #endif
 #if RX_PHASE_RETRY
@@ -5210,7 +3658,7 @@ static RX_APP_CODE int prefix_step(void)
     rx->short_retry = 0;
 #endif
     rx->cand = PREFIX_RETRY;
-    restart_symbols();
+    submit_air14();
     return 1;
 fail:
     detection_failed();
@@ -5386,15 +3834,15 @@ static RX_APP_CODE int sync_verify_step(void)
 #if LORA_RX_JOINT_SYNC
     /* A verified train plus mandatory CRC permits pooling the two sync
      * powers. Each nibble still needs evidence of its own. */
-    if (RX_SF < 8 && dm.require_crc && rx->lead >= 3u &&
+    if (RX_SF < 8 && rx->lead >= 3u &&
         (rx->weak_downchirp || (reject && rx->snr_db < -1.0f)))
         reject = ratio < 2.0f || (rx->sync_index &&
                  ratio * ratio + rx->first_sync_ratio * rx->first_sync_ratio < 18.0f);
-    if (dm.require_crc && rival > (RX_SF == 7 ? 1.6f : 3.0f) * mag[k])
+    if (rival > (RX_SF == 7 ? 1.6f : 3.0f) * mag[k])
         reject = 1;
 #endif
 #if LORA_RX_REFINE_SYNC
-    if ((RX_SF == 6 || DEFERRED_PAIR) && dm.require_crc && rx->lead >= 2u) {
+    if ((RX_SF == 6 || DEFERRED_PAIR) && rx->lead >= 2u) {
 #if LORA_RX_SYNC_TAIL
         /* Both nibbles of a recovered pair need independent confirmation
          * on the exact aligned bins, including a competing-word check. */
@@ -5412,7 +3860,7 @@ static RX_APP_CODE int sync_verify_step(void)
     }
 decision:
 #if LORA_RX_SYNC_TAIL && LORA_RX_COHERENT
-    if (RX_SF == 6 && dm.require_crc && rx->lead >= 2u && rx->snr_db < 0.0f &&
+    if (RX_SF == 6 && rx->lead >= 2u && rx->snr_db < 0.0f &&
         fabsf(rx->fc) < RX_N * 0.18f && (reject || !rx->fec_sync_ok) &&
         (!rx->weak_downchirp || rx->probe_sync.aligned_sfd)) {
         rx->sync_review = FOLD | (reject ? FAILED : 0u);
@@ -5427,7 +3875,7 @@ resolved:
          * Return to the measured preamble once, before the clock fit
          * reuses probe_sync. The deferred path independently checks
          * the other aligned downchirp and both sync tones. */
-        if (RX_SF == 6 && dm.require_crc && rx->lead >= 2u && rx->snr_db < 0.0f &&
+        if (RX_SF == 6 && rx->lead >= 2u && rx->snr_db < 0.0f &&
             !DEFERRED_PAIR && !spectral_work.probe_count && ring_holds(rx->t_grid)) {
             rx->probe_sync.deferred = PAIR_AFTER_SYNC;
             rx->bridged = 0;
@@ -5443,7 +3891,7 @@ resolved:
 #if RX_PAIR_RETRY
         /* Review a disputed final tone on the interpolated grid, one
          * transform per step. Never apply this veto at the band edge. */
-        if (rx->sync_index && dm.require_crc && (!rx->fec_sync_ok || DEFERRED_PAIR == PAIR_AFTER_SYNC) &&
+        if (rx->sync_index && (!rx->fec_sync_ok || DEFERRED_PAIR == PAIR_AFTER_SYNC) &&
             rx->snr_db < 0.0f &&
             fabsf(rx->fc) < RX_N * 0.18f && ring_holds(start - 1u)) {
             rx->sync_review = FRACTION | CHECK_WORD;
@@ -5454,25 +3902,6 @@ accepted:
 #endif
         if (++rx->sync_index != 2u)
             return 1;
-        /* Different acquisition peaks can converge on the same SFD. A
-         * nearby lock can still have worse timing, so let both try their
-         * headers until a decoder has validated one. */
-        for (unsigned i = 0; i < RX_CANDIDATES; i++) {
-            struct rx_candidate *other = &RX_CONTEXTS[i];
-            if (other == rx || !other->pending || (other->stage != P_CLOCK && other->stage != P_SYMBOLS) ||
-                !same_sync(rx, other))
-                continue;
-            if (other->stage == P_SYMBOLS && !other->first) {
-#if SPECTRAL_PHASE
-                if (other->clock_tracking && !other->fixed_clock_reserved && other->has_crc && other->plen >= 24u) {
-                    start_fixed_clock(other, rx);
-                    return 1;
-                }
-#endif
-                frame_done(candidate_end());
-                return 1;
-            }
-        }
 #if SPECTRAL_PHASE
         if (rx->phase_cfo_known) {
             float delta = lora_wrapf(rx->phase_cfo - rx->fc, 1.0f);
@@ -5611,21 +4040,6 @@ static RX_APP_CODE int lambda_step(void)
     rx->t_grid = rx->t_app;
     rx->stage = P_SFD;
     TRACE("lora: grid %u, tone %+.3f, snr %.1f dB\n", rx->t_grid, rx->tone, rx->snr_db);
-#else
-    rx->stage = P_SYMBOLS;
-    rx->cand = 0;
-    rx->cand_score = 0.0f;
-#if LORA_TIMING_PHASE
-    rx->phase_first = fabsf(rx->lam0) > 0.25f;
-#endif
-    cand_params(&rx->phase, &rx->lam);
-    rot_build(rx->lam);
-    rx->sym_i = 0;
-    rx->collected = 0;
-    rx->nib_len = 0;
-    rx->first = 1;
-    TRACE("lora: start %u, cfo %d Hz, lam %.3f, snr %.1f dB\n", rx->t_app, (int)rx->cfo_hz, rx->lam0,
-          rx->snr_db);
 #endif
     return 1;
 }
@@ -5638,7 +4052,7 @@ static void symbols_start(void)
     rx->short_retry = 0;
 #endif
     rx->cand = 0;
-    restart_symbols();
+    submit_air14();
 }
 #endif
 
@@ -5662,14 +4076,14 @@ static RX_APP_CODE int decoder_step(void)
 #if RX_PREFIX_RETRY
     case P_PREFIX: return prefix_step();
 #endif
-    case P_DC_CHECK:
-    case P_PHASE_CHECK: return phase_check_step();
 #endif
     case P_SFD_VERIFY: return sfd_verify_step();
     case P_SYNC_VERIFY: return sync_verify_step();
 #endif
 #endif
-    default: return symbol_step();
+    default:
+        frame_lost();
+        return 1;
     }
 }
 
@@ -5742,9 +4156,7 @@ static int feed_step(void)
             clock_trim = (struct lora_clock) { 0 };
 #endif
 #endif
-#ifdef GLORA_AIR14
             air14_gap();
-#endif
             discard_interrupted_candidates(dm.write_abs);
 #if LORA_RX_SPLIT
             if (dm.split) {
@@ -5995,35 +4407,16 @@ static int consume_spectrum(void)
 }
 #endif
 
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-static int partial_block_ready(void)
-{
-    if (!rx->pending || rx->stage != P_SYMBOLS)
-        return 0;
-    unsigned block_symbols = rx->first ? 8u : 4u + rx->cr;
-    if (rx->collected + 1u >= block_symbols)
-        return 0;
-    struct symbol_window w = symbol_window();
-    return symbol_window_ready(w) && ring_holds(w.oldest);
-}
-#endif
-
-enum pump_mode { PUMP_NORMAL, PUMP_FEED, PUMP_PAYLOAD };
+enum pump_mode { PUMP_NORMAL, PUMP_FEED };
 
 #if LORA_SPECTRAL_RX
 static RX_APP_CODE int run_ready_decoder(enum pump_mode mode)
 {
-#ifndef LORA_PUMP_PAYLOAD_CYCLES
     (void)mode;
-#endif
     for (unsigned i = 0; i < RX_CANDIDATES; i++) {
         unsigned slot = spectral_work.next_candidate;
         spectral_work.next_candidate = (slot + 1u) % RX_CANDIDATES;
         rx = &RX_CONTEXTS[slot];
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-        if (mode == PUMP_PAYLOAD && !partial_block_ready())
-            continue;
-#endif
         if (rx->pending) {
 #if LORA_FFT_AES3 && !LORA_RX_Q15
             RX_DSP.cached_rotation = rx->rot;
@@ -6074,8 +4467,7 @@ static int pump_split(void)
         (__atomic_load_n(&rx_frontend.input_done, __ATOMIC_ACQUIRE) &&
          dm.next_seq != __atomic_load_n(&rx_frontend.input_end, __ATOMIC_ACQUIRE));
     int worked = have_input && feed_step();
-#ifdef GLORA_AIR14
-    if (dm.require_crc && air14_ready()) {
+    if (air14_ready()) {
         unsigned at = air14_cursor();
         if (dm.write_abs - at >= RX_HISTORY_CHIPS - 8u) {
             air14_overrun();
@@ -6086,25 +4478,6 @@ static int pump_split(void)
             air14_append(x, y);
         }
     }
-#endif
-#ifdef LORA_RX_PAYLOAD_PRIORITY
-    // In the widest profile, other acquisition attempts can overtake an
-    // already validated long payload. Give its tracked clock one symbol
-    // before the next round-robin step when it trails by >2048 chips.
-    // Feed still has priority. Leave the fallback clock and probes queued.
-    if (!worked && bandwidth_hz == NBLORA_BW_WIDE && RX_SF < 8) {
-        for (unsigned i = 0; i < RX_CANDIDATES; ++i) {
-            struct rx_candidate *c = &RX_CONTEXTS[i];
-            if (!c->pending || c->stage != P_SYMBOLS || c->first || !c->has_crc || c->fixed_clock)
-                continue;
-            rx = c;
-            if ((int32_t)(dm.write_abs - candidate_end()) > 2048 && decoder_step()) {
-                worked = 1;
-                break;
-            }
-        }
-    }
-#endif
     for (unsigned i = 0; i < 3u && !worked; i++) {
         unsigned stage = dm.backend_stage;
         dm.backend_stage = (stage + 1u) % 3u;
@@ -6173,10 +4546,6 @@ static inline __attribute__((always_inline)) int pump(enum pump_mode mode)
         more = pump_step(PUMP_NORMAL);
     }
     uint32_t used = LORA_CPU_CYCLES() - start;
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-    if (mode == PUMP_PAYLOAD && used > dm.poll_payload_max)
-        dm.poll_payload_max = used;
-#endif
     dm.cycles += used;
     if (used > dm.pump_max)
         dm.pump_max = used;
@@ -6199,32 +4568,12 @@ void lora_demod_pump_feed(void)
 {
     (void)pump(PUMP_FEED);
 }
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-void lora_demod_pump_payload(void)
-{
-    (void)pump(PUMP_PAYLOAD);
-}
-
-uint32_t lora_demod_poll_payload_max(void)
-{
-    return dm.poll_payload_max;
-}
-
-LORA_IDLE_CODE void lora_demod_selftest_pump_payload(void)
-{
-    while (feed_pending())
-        lora_demod_pump_feed();
-    while (pump(PUMP_PAYLOAD)) {}
-}
-#endif
 #endif
 
 void lora_demod_finish(void)
 {
     while (lora_demod_pump()) {}
-#ifdef GLORA_AIR14
     air14_finish();
-#endif
 #if LORA_SPECTRAL_RX
     spectral_work.probe_count = 0;
 #endif
@@ -6250,7 +4599,6 @@ LORA_IDLE_CODE void lora_demod_bench(void)
     t = LORA_CPU_CYCLES();
     feed(noise, NOISE_SAMPLES);
     dm.stat[LORA_STAT_SAMPLE_CYC] = (LORA_CPU_CYCLES() - t) / NOISE_SAMPLES;
-
 
 #if LORA_FEED_PIE
     /* The vector FIR against the scalar loop: samples over the feed's whole
@@ -6282,10 +4630,8 @@ int lora_demod_receiving(void)
 {
     if (!dm.enabled)
         return 0;
-#ifdef GLORA_AIR14
-    if (dm.split && dm.require_crc && air14_busy())
+    if (air14_busy())
         return 1;
-#endif
     if (spectral_work.probe_count)
         return 1;
     for (unsigned i = 0; i < RX_CANDIDATES; ++i)
@@ -6298,10 +4644,8 @@ int lora_demod_receiving(void)
 // the optional 0.6 scale in the caller. The history may already have expired.
 unsigned lora_demod_window_power(int packet)
 {
-#ifdef GLORA_AIR14
-    if (packet && dm.split && dm.require_crc && air14_ready())
+    if (packet)
         return air14_packet_power();
-#endif
     uint32_t end = packet ? candidate_end() - RX_N : dm.write_abs;
     if (end < 128 || (int32_t)(dm.write_abs - end) < 0 || !ring_holds(end - 128))
         return 0;
@@ -6331,7 +4675,6 @@ unsigned lora_demod_noise_windows(unsigned *out, unsigned capacity)
 #endif
 #endif
 
-#ifdef GLORA_AIR14
 void air14_publish(const uint8_t *data, unsigned n, unsigned start, unsigned phase, float snr, float bins,
                    float quality)
 {
@@ -6352,4 +4695,3 @@ void air14_publish(const uint8_t *data, unsigned n, unsigned start, unsigned pha
     if (record_hook)
         record_hook(out, air14_count() - 1);
 }
-#endif

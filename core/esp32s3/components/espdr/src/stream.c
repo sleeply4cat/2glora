@@ -153,9 +153,6 @@ uint32_t stream_stat(unsigned index)
     case NB_STAT_CS8_OVERRANGE: return rx_precision_active ? lora_demod_cs8_overrange() : 0;
     case NB_STAT_HISTORY_CLIP: return rx_precision_active ? lora_demod_history_clipped() : 0;
     case NB_STAT_HISTORY_GAIN: return rx_precision_active ? lora_demod_history_scale_percent() : 0;
-#ifdef LORA_PUMP_PAYLOAD_CYCLES
-    case NB_STAT_POLL_PAYLOAD_MAX: return rx_precision_active ? lora_demod_poll_payload_max() : 0;
-#endif
 #endif
     default: return 0;
     }
@@ -502,7 +499,6 @@ void CORE1_CODE stream_unit_core1(uint32_t sequence, const uint32_t *cur, const 
 #else
 #define bench_unit(arg) ((arg) & 0x100 ? dsp_unit_core1 : dsp_unit)
 #endif
-
 
 #ifdef PROFILE
 volatile uint32_t dsp_prof[4]; /* cycles per section of dsp_unit(), see dsp.c */

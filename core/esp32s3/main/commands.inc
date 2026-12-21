@@ -1,6 +1,4 @@
-#ifdef GLORA_AIR14
 #include "air14.h"
-#endif
 /* ---- control protocol ---------------------------------------------------------------- */
 
 static uint32_t crc32(const uint8_t *data, unsigned size)
@@ -277,10 +275,8 @@ static uint8_t execute(uint8_t op, uint32_t arg, uint32_t *value)
         lora_fetch = arg ? 2u : 1u;
         return CTL_OK;
     case NBLORA_STAT:
-#ifdef GLORA_AIR14
         if (air14_stat(arg, value))
             return CTL_OK;
-#endif
         if (!LORA_STAT_VALID(arg))
             return CTL_BAD_ARGUMENT;
         *value = lora_demod_stat(arg);

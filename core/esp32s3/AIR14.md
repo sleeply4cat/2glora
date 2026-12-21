@@ -1,22 +1,15 @@
 # AIR14 receive backend for ESP32-S3
 
-The default PlatformIO targets for S3 use AIR14 with 2 MiB of quad PSRAM. Build from the repository root after the usual bootstrap.
+All S3 builds require 2 MiB of quad PSRAM. Build from the repository root after the usual bootstrap.
 
 ```sh
 pio run -d core/esp32s3 -e esp32-s3
 pio run -d meshcore -e mc-kiss -e mc-companion -e mc-repeater
 ```
 
-The previous explicit AIR14 target names remain available. For the original streaming receiver without PSRAM initialization use the following targets.
+Each of SF6, SF7 and SF8 works with 62,500, 125,000 and 203,125 Hz. The explicit header supplies CR 4/5 through 4/8 on each packet. Wire lengths are 1–255 bytes. The host tests separately exercise 256-byte internal paths with the length supplied after the header. Zero has no extended-length meaning.
 
-```sh
-pio run -d core/esp32s3 -e esp32-s3-stream
-pio run -d meshcore -e stream-kiss -e stream-companion -e stream-repeater
-```
-
-Use the same profile commands and extended packet reads as on the standard S3. Each of SF6, SF7 and SF8 works with 62,500, 125,000 and 203,125 Hz. The explicit header supplies CR 4/5 through 4/8 on each packet. Wire lengths are 1–255 bytes. The host tests separately exercise 256-byte internal paths with the length supplied after the header. Zero has no extended-length meaning.
-
-The SDK uses AIR14 for split reception with CRC required. Optional-CRC monitoring goes through the original decoder. Verify the active backend with SDK statistic 427 after a capture and check 303 for an archive overrun. A KISS build with successful allocation includes AIR14 in the manufacturer string. Companion and Repeater answer `get radio.backend` with `AIR14` or `stream`. If the workspace allocation fails, the streaming path remains available. Use the dedicated streaming build on S3 boards without PSRAM.
+AIR14 accepts packets with CRC. Startup fails if PSRAM or workspace allocation is unavailable. An archive overrun stops decoding until the next capture. SDK statistics 427 and 303 report workspace bytes and archive overruns. KISS identifies AIR14 in the manufacturer string. Companion and Repeater report `AIR14` for `get radio.backend`.
 
 ## Data path
 
@@ -30,7 +23,7 @@ The receiver checks up to nine ranked correlation grids. Pressure cuts, local fa
 
 The application core owns the queue of eight candidates. No allocation occurs in the sample pump. The shared PSRAM arena is 1,961,984 bytes. At 62.5 and 125 kHz, 262,144 chips form the ring and the remaining 913,408 bytes hold snapshots. At 203.125 kHz, 488,448 chips form the ring and 8 KiB remain for header scratch. Wide jobs read directly and expire if the writer catches them. The spectrum cache, header templates, local retry data and result store also reside in PSRAM. The internal heap supplies the receiver workspace and two 8 KiB score tables.
 
-Companion and Repeater allocate their long-lived MeshCore objects preferentially in PSRAM. RF history is allocated before the USB driver and SPIFFS. A synchronized job keeps the receiver busy during AIR14 processing. Once a packet is ready, the application can keep receiving other pending jobs until the packet queue fills or the capture deadline expires. Packet power comes from the decoded job’s own IQ history.
+Companion and Repeater allocate their long-lived MeshCore objects in PSRAM. RF history is allocated before the USB driver and SPIFFS. A synchronized job keeps the receiver busy during AIR14 processing. Once a packet is ready, the application can keep receiving other pending jobs until the packet queue fills or the capture deadline expires. Packet power comes from the decoded job’s own IQ history.
 
 The receiver keeps the most recent 32 decoded payloads in 8 KiB of PSRAM. It suppresses a second successful decode of the same bytes within eight chips of the same header. Later retransmissions still reach MeshCore, which applies its own network duplicate policy.
 
