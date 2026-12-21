@@ -1,0 +1,3 @@
+# Credits
+
+The [S3 radio component](core/esp32s3/components/espdr/) includes modified portions of h0m3us3r/eSpDR and jochenhammes/esp32-sdr-trx at revision `6de35a5138c8f6d7bf6af2b6c8dd0c99342e72f0`. See the original [notice](core/esp32s3/components/espdr/NOTICE) and [0BSD license](core/esp32s3/components/espdr/LICENSE). The optimized FFT incorporates [Espressif ESP-DSP](core/esp32s3/components/lora_modem/LICENSE.esp-dsp). The MeshCore port includes [MeshCore](meshcore/LICENSE-MeshCore.txt) patches and uses [Ed25519](meshcore/kiss/LICENSE-Ed25519.txt). Vendor PHY libraries are supplied by the build frameworks.
