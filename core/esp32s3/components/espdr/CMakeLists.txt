@@ -8,6 +8,10 @@ if(GLORA_PACKET_RADIO)
     set(packet_sources packet/iq_frame.c packet/s3_radio.c)
 endif()
 
+if(GLORA_AIR14)
+    list(APPEND ESPDR_SOURCES air14/air14.c)
+endif()
+
 idf_component_register(
     SRCS ${ESPDR_SOURCES} ${packet_sources} port/sdk_platform.c port/capture_run_mask.c port/core1_entry.S
          port/rfsdk_diag.c port/rfsdk_agc.c
@@ -32,3 +36,7 @@ target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=capture_run")
 # The diagnostics operations of the SDK image answer before the vendor's radio_set():
 # see port/rfsdk_diag.c.
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=radio_set")
+
+if(GLORA_AIR14)
+    set_source_files_properties(air14/air14.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-math-errno")
+endif()

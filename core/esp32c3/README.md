@@ -124,8 +124,8 @@ allowed across the last two payload bytes and the CRC together.
   or Wi-Fi on the same banks.
 * IRQs and both watchdogs remain enabled. A long ISR can cost an ADC window
   or PLL update. Lower priority tasks can wait for a whole packet (about
-  2.3 s at SF8, 62.5 kHz, CR 4/8 and 255 bytes). KISS stops at 85 °C and
-  resumes at 75 °C. The standalone console drops output if USB stalls.
+  2.3 s at SF8, 62.5 kHz, CR 4/8 and 255 bytes). KISS reports temperature
+  for diagnostics only. The standalone console drops output if USB stalls.
 * Reception is intermittent, particularly with long packets at SF8. A long
   frame may outlive the history needed for another alignment attempt. Signal,
   noise and output power are estimates. Absolute RF power, sensitivity,

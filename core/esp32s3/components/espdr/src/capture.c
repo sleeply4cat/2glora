@@ -1,3 +1,6 @@
+#ifdef GLORA_AIR14
+#include "air14.h"
+#endif
 /*
  * Continuous acquisition on both CPU cores.
  *
@@ -678,8 +681,12 @@ static void pump_application(void)
         ring.stop_requested = 1;
     if (!dedicated_demod())
         stream_pump();
-    else if (!lora_demod_pump())
+    else if (!lora_demod_pump()) {
+#ifdef GLORA_AIR14
+        if (air14_idle()) return;
+#endif
         wait_cycles(480u);
+    }
 }
 #endif
 

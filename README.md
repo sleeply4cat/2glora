@@ -8,6 +8,8 @@ Interoperability is still experimental. In particular, reception from ESP8266 to
 
 An [experimental ESP32-C3 port](core/esp32c3/README.md) includes a standalone packet console and all three MeshCore roles. Build it locally with native USB Serial/JTAG.
 
+The default ESP32-S3 SDK and MeshCore builds use [AIR14](core/esp32s3/AIR14.md) for CRC-protected reception on boards with 2 MiB of quad PSRAM. Companion and Repeater report the active receiver via `get radio.backend`. Separate streaming builds are available for boards without PSRAM. ESP32-C3 and ESP8266 retain their original receivers.
+
 ## Download firmware
 
 Download individual binaries from the [nightly prerelease](https://github.com/sleeply4cat/2glora/releases/tag/nightly), updated after successful builds of `master`. Tags matching `v*` publish separate [versioned releases](https://github.com/sleeply4cat/2glora/releases). To verify a nightly download on Linux, save the binary and [`SHA256SUMS`](https://github.com/sleeply4cat/2glora/releases/download/nightly/SHA256SUMS) in the same directory and run `sha256sum --ignore-missing -c SHA256SUMS`.

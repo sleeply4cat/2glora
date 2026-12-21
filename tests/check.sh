@@ -8,6 +8,19 @@ cc -O2 -Wall -Wextra -Icore/lora -I"$packet" tests/airtime.c "$packet/iq_frame.c
     core/lora/lora_{enc,phy}.c -lm -o "$tmp/airtime"
 "$tmp/airtime"
 
+cc -O2 -Wall -Wextra -Icore/lora -Icore/esp32s3/components/espdr/air14 tests/air14_profiles.c \
+    core/lora/lora_{enc,phy}.c -lm -o "$tmp/air14"
+"$tmp/air14"
+
+air=core/esp32s3/components/espdr/air14
+cc -O2 -ffp-contract=off -Icore/lora -I"$air" -I"$air/../protocol" \
+    -DESPDR_STANDARD_PHY=1 -DGLORA_PACKET_RADIO=1 -DGLORA_AIR14=1 -DLORA_RX_MONITOR=1 \
+    -DLORA_RX_SPLIT=1 -DLORA_RX_CFO_BRANCH=1 -DLORA_RX_PRECISION=1 -DLORA_RX_Q15=1 \
+    -DLORA_FFT_FIXED=2 -DLORA_FFT_AES3=1 -DLORA_SF=7 -DLORA_SPECTRAL_RX=1 \
+    -DLORA_DEM_RING_CHIPS=16384u -DLORA_WIDE_INPUT_DIV3=1 -DLORA_RX_PAYLOAD_PRIORITY=1 \
+    tests/air14_packet.c "$air/air14.c" core/lora/lora_{demod,dsp,phy,enc,synth,agc}.c -lm -o "$tmp/packet"
+"$tmp/packet"
+
 up=meshcore/upstream
 for board in s3 esp8266; do
     args=()

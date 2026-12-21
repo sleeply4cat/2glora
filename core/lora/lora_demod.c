@@ -1082,6 +1082,10 @@ static unsigned packet_preamble(void)
 #endif
 }
 
+#ifdef GLORA_AIR14
+#include "air14.h"
+#endif
+
 /* ---- public state ------------------------------------------------------- */
 
 uint32_t lora_demod_stat(unsigned index)
@@ -1120,11 +1124,17 @@ void lora_demod_set_record_hook(void (*hook)(const lora_result *f, unsigned slot
 
 unsigned lora_demod_count(void)
 {
+#ifdef GLORA_AIR14
+    if (air14_count()) return air14_count();
+#endif
     return dm.results_n;
 }
 
 const lora_result *lora_demod_result(unsigned i)
 {
+#ifdef GLORA_AIR14
+    if (air14_count()) return air14_result(i);
+#endif
     return i < dm.results_n ? &RX_RESULTS[i] : 0;
 }
 
@@ -1177,6 +1187,9 @@ LORA_IDLE_CODE unsigned lora_demod_set(unsigned arg)
 #endif
     feed_init();
     dm.results_n = 0;
+#ifdef GLORA_AIR14
+    air14_clear();
+#endif
     memset(dm.stat, 0, sizeof(dm.stat));
 #if LORA_RX_SPLIT
     rx_frontend.skipped = rx_frontend.windows = rx_frontend.step_max = 0;
@@ -1222,6 +1235,9 @@ static void demod_reset(void)
     dm.ring[1] = (int8_t *)LORA_DEM_RING_RAM + LORA_DEM_RING_BYTES;
 #endif
     dm.write_abs = 0;
+#ifdef GLORA_AIR14
+    air14_reset(RX_SF, bandwidth_hz);
+#endif
     dm.scan_abs = 0;
 #if RX_HISTORY_EXTRA
     dm.history_pos = 0;
@@ -1260,6 +1276,9 @@ static void demod_reset(void)
     memset(spectral_work.next_probe, 0, sizeof(spectral_work.next_probe));
 #endif
     dm.results_n = 0;
+#ifdef GLORA_AIR14
+    air14_clear();
+#endif
     dm.ratio_max = 0;
 #ifdef LORA_PUMP_PAYLOAD_CYCLES
     dm.poll_payload_max = 0;
@@ -2546,6 +2565,12 @@ static void commit_result(const lora_result *candidate, uint32_t end)
     if (dm.results_n < LORA_KEEP)
         dm.results_n++;
     *f = *candidate;
+#ifdef GLORA_AIR14
+    if (air14_count()) {
+        lora_result *out = air14_push();
+        if (out) *out = *candidate;
+    }
+#endif
     if (record_hook)
         record_hook(f, slot);
     frame_done(end);
@@ -2710,6 +2735,14 @@ static void cand_params(unsigned *phase, float *lam)
 
 static void restart_symbols(void)
 {
+#ifdef GLORA_AIR14
+    if (dm.split && dm.require_crc && air14_ready()) {
+        air14_offer(rx->t_frame + RX_LEAD_CHIPS(rx->lead), rx->fc, 2 * rx->e,
+                rx->quality, rx->t_frame, rx->phase, rx->snr_db);
+        frame_done(rx->t_frame);
+        return;
+    }
+#endif
     rx->stage = P_SYMBOLS;
     rx->sym_i = 0;
     rx->collected = 0;
@@ -5709,6 +5742,9 @@ static int feed_step(void)
             clock_trim = (struct lora_clock) { 0 };
 #endif
 #endif
+#ifdef GLORA_AIR14
+            air14_gap();
+#endif
             discard_interrupted_candidates(dm.write_abs);
 #if LORA_RX_SPLIT
             if (dm.split) {
@@ -6038,6 +6074,19 @@ static int pump_split(void)
         (__atomic_load_n(&rx_frontend.input_done, __ATOMIC_ACQUIRE) &&
          dm.next_seq != __atomic_load_n(&rx_frontend.input_end, __ATOMIC_ACQUIRE));
     int worked = have_input && feed_step();
+#ifdef GLORA_AIR14
+    if (dm.require_crc && air14_ready()) {
+        unsigned at = air14_cursor();
+        if (dm.write_abs - at >= RX_HISTORY_CHIPS - 8u) {
+            air14_overrun();
+        } else if (dm.write_abs - at >= 64u) {
+            int8_t a[128], b[128];
+            const uint8_t *x = (const uint8_t *)history_samples(dm.ring[0], at, 64, a);
+            const uint8_t *y = (const uint8_t *)history_samples(dm.ring[1], at, 64, b);
+            air14_append(x, y);
+        }
+    }
+#endif
 #ifdef LORA_RX_PAYLOAD_PRIORITY
     // In the widest profile, other acquisition attempts can overtake an
     // already validated long payload. Give its tracked clock one symbol
@@ -6173,6 +6222,9 @@ LORA_IDLE_CODE void lora_demod_selftest_pump_payload(void)
 void lora_demod_finish(void)
 {
     while (lora_demod_pump()) {}
+#ifdef GLORA_AIR14
+    air14_finish();
+#endif
 #if LORA_SPECTRAL_RX
     spectral_work.probe_count = 0;
 #endif
@@ -6230,6 +6282,10 @@ int lora_demod_receiving(void)
 {
     if (!dm.enabled)
         return 0;
+#ifdef GLORA_AIR14
+    if (dm.split && dm.require_crc && air14_busy())
+        return 1;
+#endif
     if (spectral_work.probe_count)
         return 1;
     for (unsigned i = 0; i < RX_CANDIDATES; ++i)
@@ -6242,6 +6298,10 @@ int lora_demod_receiving(void)
 // the optional 0.6 scale in the caller. The history may already have expired.
 unsigned lora_demod_window_power(int packet)
 {
+#ifdef GLORA_AIR14
+    if (packet && dm.split && dm.require_crc && air14_ready())
+        return air14_packet_power();
+#endif
     uint32_t end = packet ? candidate_end() - RX_N : dm.write_abs;
     if (end < 128 || (int32_t)(dm.write_abs - end) < 0 || !ring_holds(end - 128))
         return 0;
@@ -6269,4 +6329,27 @@ unsigned lora_demod_noise_windows(unsigned *out, unsigned capacity)
     return n;
 }
 #endif
+#endif
+
+#ifdef GLORA_AIR14
+void air14_publish(const uint8_t *data, unsigned n, unsigned start, unsigned phase, float snr, float bins,
+                   float quality)
+{
+    if (n > LORA_DEM_MAX_PAYLOAD)
+        return;
+    lora_result *out = air14_push();
+    if (!out)
+        return;
+    memset(out, 0, sizeof *out);
+    memcpy(out->payload, data, n);
+    out->len = n;
+    out->flags = LORA_RESULT_HEADER_OK | LORA_RESULT_CRC_OK | ((phase & 3u) << 2);
+    out->start_chip = start;
+    out->snr_db_q2 = (int16_t)lora_lrintf(snr * 4.f);
+    out->cfo_hz = (int32_t)lora_lrintf(bins * ((float)bandwidth_hz / RX_N));
+    out->quality_q4 = (uint16_t)(quality * 16.f + .5f);
+    dm.stat[LORA_STAT_DECODED]++;
+    if (record_hook)
+        record_hook(out, air14_count() - 1);
+}
 #endif

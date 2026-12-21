@@ -77,6 +77,7 @@ public:
     void resetStats() override;
     void accept(const uint8_t *data, unsigned length, const glora_signal &signal);
     bool hasPacket() const { return queued != 0; }
+    bool queueFull() const { return queued == sizeof(queue) / sizeof(queue[0]); }
 };
 
 class GloraBoard : public mesh::MainBoard {

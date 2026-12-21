@@ -32,6 +32,9 @@ static bool serial_try_write(const uint8_t *p, size_t n)
 }
 #else
 #define BOARD_NAME "2glora ESP32-S3"
+#ifdef GLORA_AIR14
+#include "air14.h"
+#endif
 #include "soc/sens_struct.h"
 #include "s3_radio.h"
 #include "control.h"
@@ -64,26 +67,28 @@ static unsigned head, tail, errors;
 static int32_t last_cfo;
 static bool cfo_valid;
 static uint32_t last_frame;
-static int16_t temperature;
-static bool cooling;
+// Telemetry only. A missing sensor must not stop RX or reject a transmission.
+static int16_t temperature = INT16_MIN;
 static uint32_t sampled_at;
-
-enum { STOP_TENTHS = 850, RESUME_TENTHS = 750 };
 
 #ifdef CONFIG_IDF_TARGET_ESP32C3
 static void sample_temperature(void)
 {
     static temperature_sensor_handle_t sensor;
+    static bool enabled;
     float value;
+    sampled_at = esp_timer_get_time() / 1000;
     temperature = INT16_MIN;
     if (!sensor) {
         temperature_sensor_config_t cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(20, 100);
-        ESP_ERROR_CHECK(temperature_sensor_install(&cfg, &sensor));
-        ESP_ERROR_CHECK(temperature_sensor_enable(sensor));
+        if (temperature_sensor_install(&cfg, &sensor) != ESP_OK) return;
+    }
+    if (!enabled) {
+        if (temperature_sensor_enable(sensor) != ESP_OK) return;
+        enabled = true;
     }
     if (temperature_sensor_get_celsius(sensor, &value) == ESP_OK)
         temperature = lroundf(value * 10);
-    sampled_at = esp_timer_get_time() / 1000;
 }
 #define poll_temperature sample_temperature
 #else
@@ -102,10 +107,6 @@ static void sample_temperature(void)
 
 static void poll_temperature(void)
 {
-    if (cooling) {
-        sample_temperature();
-        return;
-    }
     SENS.sar_tctrl.tsens_dump_out = 1;
     unsigned start = cpu_cycles();
     while (!SENS.sar_tctrl.tsens_ready) {
@@ -122,7 +123,7 @@ static void poll_temperature(void)
 
 #endif
 static uint32_t milliseconds(void) { return esp_timer_get_time() / 1000; }
-static bool busy(void) { return cooling || glora_busy() != 0; }
+static bool busy(void) { return glora_busy() != 0; }
 static void reset_gain(void) { retune = true; }
 static void reboot(void) { restarting = true; }
 static int poll_tx(void) { return completion; }
@@ -156,7 +157,6 @@ static bool configure(const kiss_radio *config)
 
 static bool stage(const uint8_t *data, uint8_t length)
 {
-    if (cooling) return false;
     packet = data;
     packet_length = length;
     completion = -1;
@@ -218,7 +218,7 @@ static bool poll_modem(void)
     last = now;
 #ifndef CONFIG_IDF_TARGET_ESP32C3
     static uint32_t sampled;
-    if (!cooling && !retune && !packet && now - sampled >= 1200000) {
+    if (!retune && !packet && now - sampled >= 1200000) {
         sampled = now;
         kiss_sample(profile.bandwidth, !busy() && head == tail);
     }
@@ -248,7 +248,7 @@ static bool poll_modem(void)
     if (cfo_valid && ms - last_frame > 60000) cfo_valid = false;
     uint32_t elapsed = ms - sampled_at;
     if (elapsed >= 2000) poll_temperature();
-    return packet || retune || restarting || temperature >= STOP_TENTHS || temperature == INT16_MIN;
+    return packet || retune || restarting;
 }
 
 static bool tune(void)
@@ -286,29 +286,19 @@ void app_main(void)
     configure(&profile);
     load_identity();
     sample_temperature();
+#ifdef GLORA_AIR14
+    static kiss_driver air_driver;
+    air_driver = driver;
+    if (air14_ready()) air_driver.name = BOARD_NAME " AIR14";
+    kiss_init(&air_driver, profile);
+#else
     kiss_init(&driver, profile);
+#endif
 
     for (;;) {
         if (restarting) {
             vTaskDelay(pdMS_TO_TICKS(80));
             esp_restart();
-        }
-        if (temperature >= STOP_TENTHS || temperature == INT16_MIN) {
-            cooling = true;
-            glora_sleep();
-            if (packet) {
-                packet = NULL;
-                completion = 0;
-            }
-            while (!restarting && (temperature == INT16_MIN || temperature > RESUME_TENTHS)) {
-                poll_modem();
-                vTaskDelay(1);
-            }
-            glora_wake();
-            sample_temperature();
-            cooling = false;
-            retune = true;
-            continue;
         }
         if (retune) {
             if (!tune()) abort();
