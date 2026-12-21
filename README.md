@@ -29,6 +29,4 @@ Choose **Companion** for a serial MeshCore client, **Repeater** for a standalone
 
 Use the same settings on both nodes. The default is **2447 MHz, SF7, 125 kHz, CR 4/5**. All roles use a 32-symbol preamble. Supported settings are SF6–8, CR 4/5–4/8 and bandwidths of 62.5, 125 and 203.125 kHz.
 
-On ESP32-S3 and ESP32-C3, the Companion and Repeater consoles accept `get radio.active` for the current settings and `get radio.rx` for the last packet’s SNR. On S3, `get radio.backend` reports `AIR14` or `stream`.
-
-[SNR at 50% reception by receiver and coding rate](RECEPTION.md) · [Credits and licenses](CREDITS.md)
+[Credits and licenses](CREDITS.md)
