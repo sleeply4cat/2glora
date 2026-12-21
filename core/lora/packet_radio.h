@@ -14,7 +14,7 @@ enum { GLORA_OK = 0, GLORA_INVALID = 2, GLORA_BUSY = 3, GLORA_FAILED = 6 };
 typedef struct {
     uint32_t hz, bandwidth;
     uint8_t sf, cr;
-    int8_t power; // Native TX setting (S3 PBUS, ESP8266 gain in dB).
+    int8_t power; // Native TX setting (S3 PBUS, C3 nominal level, ESP8266 gain in dB).
 } glora_config;
 
 struct glora_signal {
@@ -37,7 +37,7 @@ typedef void (*glora_receiver)(const uint8_t *, unsigned, const struct glora_sig
 void glora_init(glora_receiver receive, bool (*should_stop)(void));
 bool glora_configure(const glora_config *config, int32_t rx_offset_hz);
 // Synchronous RX and TX. Zero is success. A zero window uses the backend default
-// (application stop on S3, at most 6 s on ESP8266). TX always uses the unshifted centre.
+// (application stop on S3, 100 ms on C3, at most 6 s on ESP8266). TX always uses the unshifted centre.
 unsigned glora_poll(unsigned window_ms);
 unsigned glora_send(const glora_config *config, const uint8_t *data, unsigned length, uint32_t *stats);
 bool glora_busy(void);

@@ -11,7 +11,9 @@ static_assert(TX_MIN_HZ == GLORA_MIN_HZ && TX_MAX_HZ == GLORA_MAX_HZ);
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#ifndef CONFIG_IDF_TARGET_ESP32C3
 static_assert(LORA_TX_POWER == tx_power::dbm(tx_power::default_code));
+#endif
 static_assert(MAX_LORA_TX_POWER == tx_power::maximum);
 GloraRadio radio_driver;
 GloraBoard board;
@@ -48,9 +50,13 @@ bool GloraRadio::setParams(float mhz, float khz, uint8_t sf, uint8_t cr)
         return false;
     }
     profile = requested;
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+    last_rssi = -128;
+#else
     noise = {};
     current_power = 0;
     last_rssi = rx_power::unknown;
+#endif
     detected = interference = busy = false;
     have_rx = false;
     last = {};
@@ -71,6 +77,7 @@ void GloraRadio::accept(const uint8_t *data, unsigned length, const glora_signal
     packet.signal = signal;
 }
 
+#ifndef CONFIG_IDF_TARGET_ESP32C3
 // Mean I²+Q² in the filtered history, before optional history compression.
 // Full scale is a complex sinusoid with radius 127. No conversion to RF dBm.
 static float relativePower(unsigned sum, unsigned scale)
@@ -79,6 +86,7 @@ static float relativePower(unsigned sum, unsigned scale)
     return sum && scale ? sum / (128.0f * radius * radius) : 0;
 }
 
+#endif
 int GloraRadio::recvRaw(uint8_t *bytes, int size)
 {
     if (!queued) return 0;
@@ -90,7 +98,11 @@ int GloraRadio::recvRaw(uint8_t *bytes, int size)
         return 0;
     }
     last = packet.signal;
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+    last_rssi = last.rssi;
+#else
     last_rssi = rx_power::nominal(relativePower(last.power, last.scale), last.gain, rx_power::mean);
+#endif
     have_rx = true;
     last_length = packet.length;
     last_frequency = profile.hz;
@@ -101,8 +113,12 @@ int GloraRadio::recvRaw(uint8_t *bytes, int size)
 
 uint32_t GloraRadio::getEstAirtimeFor(int length)
 {
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+    return glora_airtime_ms(profile.sf, profile.cr, profile.bandwidth, length);
+#else
     const iq_profile phy{profile.sf, profile.bandwidth, profile.cr};
     return iq_airtime_ms(&phy, length);
+#endif
 }
 
 bool GloraRadio::startSendRaw(const uint8_t *bytes, int length)
@@ -127,6 +143,17 @@ void GloraRadio::resetStats()
     glora_reset_stats();
 }
 
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+bool GloraRadio::setTxPower(int dbm)
+{
+    if (!tx_power::valid(dbm)) return false;
+    if (profile.power == dbm) return true;
+    File file = SPIFFS.open("/radio.c3", FILE_WRITE);
+    if (!file || file.write(uint8_t(dbm + 5)) != 1 || !file.sync()) return false;
+    profile.power = dbm;
+    return true;
+}
+#else
 bool GloraRadio::setPbus(unsigned setting)
 {
     if (setting < 32 || setting > 127) return false;
@@ -144,11 +171,14 @@ bool GloraRadio::savePbus(unsigned setting)
     return setPbus(setting);
 }
 
+#endif
 void GloraBoard::reboot()
 {
+#ifndef CONFIG_IDF_TARGET_ESP32C3
     // ESP-IDF runs unicore. The SDK owns core 1 and IDF won't stop it here.
     esp_cpu_reset(1);
     esp_cpu_stall(1);
+#endif
     esp_restart();
 }
 
@@ -179,6 +209,9 @@ bool GloraBoard::handleCommand(const char *command, uint32_t, char *reply)
         sprintf(reply, "> %u", radio_driver.getTxStatus());
         return true;
     }
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+    return false;
+#else
     if (strcmp(command, "get radio.pbus") == 0) {
         sprintf(reply, "> %u", radio_driver.getPbus());
         return true;
@@ -194,6 +227,7 @@ bool GloraBoard::handleCommand(const char *command, uint32_t, char *reply)
         strcpy(reply, radio_driver.savePbus(setting) ? "OK" : "Error: PBUS selector could not be saved");
     }
     return true;
+#endif
 }
 
 float GloraBoard::getMCUTemperature()
@@ -211,6 +245,7 @@ float GloraBoard::getMCUTemperature()
     return result == ESP_OK ? value : NAN;
 }
 
+#ifndef CONFIG_IDF_TARGET_ESP32C3
 static const char *decibels(float power, char (&buf)[16])
 {
     if (power <= 0) return "n/a";
@@ -218,6 +253,7 @@ static const char *decibels(float power, char (&buf)[16])
     return buf;
 }
 
+#endif
 void GloraRadio::endCapture(bool ok, bool interrupted, bool activity)
 {
     busy = interrupted || !ok;
@@ -225,6 +261,10 @@ void GloraRadio::endCapture(bool ok, bool interrupted, bool activity)
     detected = activity;
     interference = false;
     if (!ok) return;
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+    if (!busy && !detected && !queued && threshold && c3_level(true) != -128)
+        interference = c3_level(false) - c3_level(true) > int(threshold);
+#else
     const auto agc = s3_radio_agc();
     current_power = relativePower(agc.power, agc.scale);
     if (agc.gain != noise.gain) {
@@ -233,6 +273,7 @@ void GloraRadio::endCapture(bool ok, bool interrupted, bool activity)
     }
     if (busy || detected || queued) return;
     interference = noise.sample(current_power, threshold, profile.bandwidth, rx_power::mean);
+#endif
 }
 
 bool GloraRadio::isReceiving()
@@ -246,7 +287,9 @@ bool GloraRadio::isReceiving()
 
 bool GloraRadio::diagnostics(const char *command, char *reply) const
 {
+#ifndef CONFIG_IDF_TARGET_ESP32C3
     char a[16], b[16];
+#endif
     if (!strcmp(command, "get board.reset")) {
         sprintf(reply, "> reset=%u uptime_ms=%lu", unsigned(esp_reset_reason()), millis());
     } else if (!strcmp(command, "get radio.active")) {
@@ -257,10 +300,31 @@ bool GloraRadio::diagnostics(const char *command, char *reply) const
         else strcpy(reply, "> n/a");
     } else if (!strcmp(command, "get radio.rx")) {
         if (!have_rx) strcpy(reply, "> n/a");
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+        else sprintf(reply, "> hz=%u len=%u cfo_hz=%ld snr_db=%.2f gain=%u rssi_est=%d",
+                     last_frequency, last_length, long(last.cfo_hz), last.snr_q2 * 0.25, last.gain, last_rssi);
+#else
         else snprintf(reply, 150, "> hz=%u len=%u cfo_hz=%ld snr_db=%.2f quality=%.2f signal_dbfs=%s gain=%u rssi_est=%d",
                       last_frequency, last_length, long(last.cfo_hz), last.snr_q2 * 0.25,
                       last.quality_q4 / 16.0, decibels(relativePower(last.power, last.scale), a), last.gain, last_rssi);
+#endif
     } else if (!strcmp(command, "get radio.agc")) {
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+        sprintf(reply, "> enabled=1 gain=%u peak_cycles=%u", c3_gain(), c3_peak_cycles());
+    } else if (!strcmp(command, "get radio.noise")) {
+        sprintf(reply, "> noise_est=%d", c3_level(true));
+    } else if (!strcmp(command, "get radio.timing")) {
+        strcpy(reply, "> ");
+        c3_timing(reply + 2, 148);
+        reply[strcspn(reply, "\r\n")] = 0;
+    } else if (!strcmp(command, "get radio.capture")) {
+        strcpy(reply, "> ");
+        c3_capture_stats(reply + 2, 148);
+        reply[strcspn(reply, "\r\n")] = 0;
+    } else if (!strcmp(command, "get radio.clock")) {
+        sprintf(reply, "> rxirq=%u txirq=%u max=%u",
+                c3_irq_count(true), c3_irq_count(false), c3_irq_max());
+#else
         const auto agc = s3_radio_agc();
         snprintf(reply, 150, "> enabled=%u gain=%u noise_q6=%u peak_q3=%u clip=%u up=%u down=%u busy_steps=%u",
                  agc.enabled, agc.gain, agc.noise, agc.peak, agc.clipped, agc.up, agc.down, agc.busy_steps);
@@ -268,12 +332,17 @@ bool GloraRadio::diagnostics(const char *command, char *reply) const
         snprintf(reply, 150, "> gain=%u bw=%u measured_dbfs=%s noise_est=%d effective=%d profile=mean",
                  noise.measured_gain, unsigned(profile.bandwidth), decibels(noise.measured, a), noise.value,
                  noise.effective);
+#endif
     } else if (!strcmp(command, "get radio.cad")) {
         snprintf(reply, 150, "> sync=%u energy=%u total=%u", cad_deferrals, energy_deferrals, deferrals);
     } else if (!strcmp(command, "get radio.channel")) {
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+        sprintf(reply, "> cad=%u threshold_db=%u gain=%u level=%d floor=%d", cad, threshold, c3_gain(), c3_level(false), c3_level(true));
+#else
         snprintf(reply, 150, "> cad=%u threshold_db=%u gain=%u level_dbfs=%s floor_dbfs=%s noise_est=%d noise_gain=%u deferrals=%u interrupted=%u",
                  cad, threshold, noise.gain, decibels(current_power, a), decibels(noise.power, b), noise.value, noise.measured_gain,
                  deferrals, interrupts);
+#endif
     } else if (!strcmp(command, "get radio.adc")) {
         const auto &s = *glora_stats();
         snprintf(reply, 150, "> checked=%llu rails=%llu history_clip=%llu cs8_over=%llu",
@@ -287,9 +356,15 @@ bool GloraRadio::diagnostics(const char *command, char *reply) const
         sprintf(reply, "> detected=%u decoded=%u recv=%u sent=%u", s.detected, s.decoded, received, sent);
     } else if (!strcmp(command, "get radio.tx")) {
         if (!have_tx) strcpy(reply, "> n/a");
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+        else sprintf(reply, "> status=%u late=%u skipped=%u", tx_status, tx_stats & 65535, tx_stats >> 16);
+    } else if (!strcmp(command, "get radio.power")) {
+        sprintf(reply, "> nominal_dbm=%d pbus=%u", getTxPower(), c3_power_code(getTxPower()));
+#else
         else sprintf(reply, "> status=%u blocks=%u render_us=%u", tx_status, tx_stats & 65535, tx_stats >> 16);
     } else if (!strcmp(command, "get radio.power")) {
         sprintf(reply, "> pbus=%u nominal_dbm=%d dBr=n/a", getPbus(), getTxPower());
+#endif
     } else return false;
     return true;
 }

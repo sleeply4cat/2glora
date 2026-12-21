@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# images.sh {s3|esp8266} ROLE OUTPUT or images.sh verify OUTPUT
+# images.sh {s3|c3|esp8266} ROLE OUTPUT or images.sh verify OUTPUT
 set -euo pipefail
 port=$(cd "$(dirname "$0")/.." && pwd)
 if [[ $1 == verify ]]; then
@@ -26,10 +26,12 @@ case $role in companion|repeater|kiss) ;; *) exit 2 ;; esac
 mkdir -p "$out"
 image="$out/mc-$role-$board"
 case $board in
-    s3)
-        src="$port/.pio/build/mc-$role"
+    s3|c3)
+        target=mc-$role
+        if [[ $board == c3 ]]; then target=c3-$role; fi
+        src="$port/.pio/build/$target"
         grep -qx '#define CONFIG_BOOTLOADER_LOG_LEVEL 0' "$src/bootloader/config/sdkconfig.h"
-        "${ESPTOOL_PYTHON:-$port/../.venv/bin/python}" -m esptool --chip esp32s3 merge-bin \
+        "${ESPTOOL_PYTHON:-$port/../.venv/bin/python}" -m esptool --chip "esp32$board" merge-bin \
             --flash-mode dio --flash-freq 40m --flash-size 4MB \
             -o "$image-merged.bin" 0x0 "$src/bootloader.bin" \
             0x8000 "$src/partitions.bin" 0x10000 "$src/firmware.bin"

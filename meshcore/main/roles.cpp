@@ -5,6 +5,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include <new>
 
 static constexpr char tag[] = "meshcore";
 static StdRNG forwarding_random;
@@ -13,8 +14,10 @@ static SimpleMeshTables tables;
 
 #if MC_COMPANION
 #include "usb_frames.h"
+#ifndef CONFIG_IDF_TARGET_ESP32C3
 static UsbFrames interface;
-#else
+#endif
+#elif !defined(CONFIG_IDF_TARGET_ESP32C3)
 static MyMesh repeater(board, radio_driver, scheduler_clock, forwarding_random, rtc_clock, tables);
 #endif
 
@@ -60,20 +63,38 @@ extern "C" void app_main()
         ESP_LOGE(tag, "Cannot configure RF");
         return;
     }
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+    if (File settings = SPIFFS.open("/radio.c3"))
+        radio_driver.loadPower(settings.read() - 5);
+#else
     if (File settings = SPIFFS.open("/radio.pbus")) {
         const int value = settings.read();
         if (value >= 0) radio_driver.setPbus(value);
     }
-
+#endif
     sensors.begin();
 #if MC_COMPANION
     DataStore store(SPIFFS, rtc_clock);
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+    // The application is idle while capture owns the two ADC banks.
+    // Leave permanent SRAM to the capture task and its history.
+    constexpr unsigned offset = (sizeof(MyMesh) + 15u) & ~15u;
+    static_assert(offset + sizeof(UsbFrames) <= 32768);
+    auto &mesh = *new ((void *)0x3fca0000) MyMesh(radio_driver, forwarding_random, rtc_clock, tables, store);
+    auto &interface = *new ((void *)(0x3fca0000 + offset)) UsbFrames;
+#else
     static MyMesh mesh(radio_driver, forwarding_random, rtc_clock, tables, store);
+#endif
     store.begin();
     mesh.begin();
     mesh.startInterface(interface);
 #else
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+    static_assert(sizeof(MyMesh) <= 32768);
+    auto &mesh = *new ((void *)0x3fca0000) MyMesh(board, radio_driver, scheduler_clock, forwarding_random, rtc_clock, tables);
+#else
     MyMesh &mesh = repeater;
+#endif
     if (!begin_repeater(mesh, SPIFFS)) return;
 #endif
 
@@ -92,5 +113,8 @@ extern "C" void app_main()
         const bool ok = glora_poll(0) == 0;
         radio_driver.endCapture(ok, interrupted, glora_stats()->detected != detected);
         if (!ok) delay(5);
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+        else delay(1);  // Let the idle task feed its watchdog.
+#endif
     }
 }

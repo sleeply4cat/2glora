@@ -11,6 +11,8 @@ extern "C" {
 #ifdef ESP8266
 #include "dual.h"
 #define HOT IRAM_ATTR
+#elif defined(GLORA_C3_STREAM)
+#define HOT
 #else
 #define HOT
 #define RX_RING_SIZE 32768u
@@ -59,6 +61,42 @@ struct Mini {
   unsigned extraCfo = 0, retries = 0, foreign = 0, badCrc = 0;
   unsigned crcFailed = 0;
   bool stale = false, parityFailed = false, shortFrame = false;
+#ifdef GLORA_C3_STREAM
+  unsigned peakQuality = 0, recovered = 0;
+  bool expiredRetry = false;
+  // One parity equation can restore one erased bit. A single wrong
+  // adjacent Gray symbol changes exactly one row. Require an isolated
+  // weak FFT peak, a matching row and a one-bin move. Never search CRC.
+  HOT bool restoreErasure(int end, int cfo, int row, int used, const uint8_t *cw) {
+    auto *block = tables->peaks + end - 5;
+    int worst = 0, low = 64, next = 64;
+    for (int i = 0; i < 5; ++i) {
+      int q = block[i] >> 9;
+      if (q < low) { next = low; low = q; worst = i; }
+      else if (q < next) next = q;
+    }
+    if (low > 36 || low + 6 > next || next < 30) return false;
+    service();
+    int j = worst - row - 1;
+    if (j < 0) j += sf;
+    int sym = ((block[worst] - cfo + 1) & (2 * N - 1)) >> 1;
+    int bin = (sym - 1) & (N - 1);
+    int candidate = bin ^ ((1 << (sf - j)) - 1);
+    int distance = abs(candidate - bin);
+    if (distance != 1 && distance != N - 1) return false;
+    tables->decoded[used + row] = tables->code[cw[row] ^ (16 >> worst)];
+    return true;
+  }
+  // Cached peaks can still be reparsed after the preamble has left the
+  // ring. Only another alignment would need the original IQ again.
+  bool cannotRetry(int at) {
+    if (stale) return true;
+    if (!circular || headerAt < 0 || pump.written <= unsigned(at) + RX_RING_SIZE)
+      return false;
+    expiredRetry = true;
+    return true;
+  }
+#endif
   unsigned shortFFTs = 0, refined = 0;
   unsigned shifted = 0;
   inline __attribute__((always_inline)) bool retryCfo(int at, int ref) {
@@ -84,20 +122,36 @@ struct Mini {
     timing = error / 2;
     if (abs(timing) > 192) return false;
     carrierFine = ((up - timing + 64 * N) & (128 * N - 1)) - 64 * N;
-#if defined(ESP8266) && defined(GLORA_IQ_TX)
+#if (defined(ESP8266) && defined(GLORA_IQ_TX)) || defined(GLORA_C3_STREAM)
     // The payload FFT samples once per chip. Its CFO aliases modulo BW.
     // The other half-chip sample distinguishes the two possible carriers:
     // adding one bandwidth reverses the predicted half-chip phase.
-    if (narrowBand) {
+#ifdef ESP8266
+    if (narrowBand)
+#endif
+    {
       int score = 0;
+#ifndef GLORA_C3_STREAM
       const auto *ring = reinterpret_cast<const uint8_t *>(samples);
+#endif
       for (int j = 0; j < 2 * N; j += 2) {
         service();
+#ifdef GLORA_C3_STREAM
+        IQ a = code((at + 8 * N + j) & (RX_RING_SIZE - 1));
+        IQ b = code((at + 8 * N + j + 1) & (RX_RING_SIZE - 1));
+        int x = a.x, y = a.y, u = b.x, v = b.y;
+#else
         int a = ring[(at + 8 * N + j) & (RX_RING_SIZE - 1)];
         int b = ring[(at + 8 * N + j + 1) & (RX_RING_SIZE - 1)];
         int x = tables->val[a & 15], y = tables->val[a >> 4];
         int u = tables->val[b & 15], v = tables->val[b >> 4];
+#endif
+#ifdef GLORA_C3_STREAM
+        // FFT bins are unsigned. A wrap by N flips the half-chip phase.
+        int k = j - N + ((carrierFine + timing) >> 6);
+#else
         int k = j - N + (up >> 6);
+#endif
         int c = sine[(k + N) & (4 * N - 1)] >> 8;
         int s = sine[k & (4 * N - 1)] >> 8;
         score += ((x * u + y * v) * c + (x * v - y * u) * s) >> 5;
@@ -106,10 +160,15 @@ struct Mini {
     }
 #endif
 #endif
-#if defined(GLORA_PACKET_RADIO) && defined(ESP8266)
+#if defined(GLORA_PACKET_RADIO) && (defined(ESP8266) || defined(GLORA_C3_STREAM))
     clock = {-timing * 512, 0, 0};
     if (circular && pump.written <= unsigned(at) + RX_RING_SIZE)
       seedClock(at, (up + 64) >> 7);
+#endif
+#ifdef GLORA_C3_STREAM
+    // The first header may fault in multiple cold flash lines at once.
+    if (pump.active && int32_t(esp_cpu_get_cycle_count() - pump.deadline) >= -14500)
+      pump.sample();
 #endif
     if (parse(at, ref) || retryCfo(at, ref + 1))
       return true;
@@ -158,18 +217,24 @@ struct Mini {
   // Project a short section of the original ring onto the winning FFT
   // bin using the same derotated chirp. No second FFT or IQ copy.
   HOT int project(int pos, int bin, int start) {
-    const auto *ring = reinterpret_cast<const uint8_t *>(samples);
     int re = 0, im = 0;
     for (int i = start; i < start + N / 8; i += (N == 256 ? 2 : 1)) {
       service();
-      unsigned v = ring[(pos + 2 * i) & (RX_RING_SIZE - 1)];
-      int x = tables->val[v & 15], y = tables->val[v >> 4];
+      IQ z = fftInput((pos + 2 * i) & (RX_RING_SIZE - 1));
+      int x = z.x, y = z.y;
       IQ r = bins[256 + i];
       int a = (x * r.x - y * r.y) >> 14, b = (x * r.y + y * r.x) >> 14;
       int k = (-4 * i * bin) & (4 * N - 1);
       int co = sine[(k + N) & (4 * N - 1)] >> 8, si = sine[k] >> 8;
+#ifdef GLORA_C3_STREAM
+      // Keep weak int8 projections above the rounding floor. The C3
+      // uses at most 16 terms here, including SF8.
+      re += (a * co - b * si) >> 2;
+      im += (a * si + b * co) >> 2;
+#else
       re += (a * co - b * si) >> 8;
       im += (a * si + b * co) >> 8;
+#endif
     }
     return re || im ? PayloadClock::angle(re, im) : 65536;
   }
@@ -198,8 +263,19 @@ struct Mini {
     int a = project(pos, bin, start);
     int b = project(pos, bin, start + N / 4);
     int c = project(pos, bin, start + N / 2);
-    if (a != 65536 && b != 65536 && c != 65536)
+#ifdef GLORA_C3_STREAM
+    service();
+#endif
+    if (a != 65536 && b != 65536 && c != 65536) {
+#ifdef GLORA_C3_STREAM
+      clock.observe(a, b, c, early, shift, N, sf == 8 && pump.bw == 62500);
+#else
       clock.observe(a, b, c, early, shift, N);
+#endif
+    }
+#ifdef GLORA_C3_STREAM
+    service();
+#endif
   }
   uint32_t signalSum = 0, noiseSum = 0;
   HOT void prepareChirp() {
@@ -220,6 +296,9 @@ struct Mini {
 #include "fft.inc"
 #ifdef ESP8266
   IRAM_ATTR
+#endif
+#ifdef GLORA_C3_STREAM
+  __attribute__((noipa))
 #endif
   __attribute__((optimize("O3"))) int tone(int pos, bool down = false) {
 #ifdef ESP8266
@@ -319,6 +398,10 @@ struct Mini {
     uint8_t nib[150];
 #endif
     int used = 0, len = 0, cr = 4, k = 0;
+#ifdef GLORA_C3_STREAM
+    bool repairedTail = false;
+    recovered = 0;
+#endif
     while (!used || used < 9 + 2 * len) {
       int rows = used ? sf : LORA_HEADER_ROWS(sf);
       uint8_t cw[8] = {};
@@ -327,7 +410,7 @@ struct Mini {
         if (k >= int(sizeof peaks / sizeof peaks[0]))
           return false;
         if (k == cached) {
-#if defined(GLORA_PACKET_RADIO) && defined(ESP8266)
+#if defined(GLORA_PACKET_RADIO) && (defined(ESP8266) || defined(GLORA_C3_STREAM))
           int shift = (clock.position + 16384) >> 15;
           int position = off + shift;
           if (circular && !stale) {
@@ -335,8 +418,10 @@ struct Mini {
               if (pump.written >= pump.total) return false;
               pump.sample();
             }
+#ifdef ESP8266
             WDT_FEED();
             if (U0S & 255) drainHostFifo();
+#endif
             size = pump.written;
           }
           rotation = carrierFine + ((clock.carrier + 2048) >> 12) * 8;
@@ -344,9 +429,20 @@ struct Mini {
           int peak = tone(position);
           payloadWindow = false;
           rotation = 0;
+#ifdef GLORA_C3_STREAM
+          service();
+          int mask = sf != 8 || pump.bw == 203125 ? 3 : pump.bw == 125000 ? 1 : 0;
+          if (peak >= 0 && !(cached & mask))
+            trackClock(position, peak / 2, shift);
+#else
           if (peak >= 0 && (cached & 3) == 0) trackClock(position, peak / 2, shift);
+#endif
           clock.position += clock.rate;
-          peaks[cached++] = peak < 0 ? peak : (peak - sampleSlip) & (2 * N - 1);
+          int saved = (peak - sampleSlip) & (2 * N - 1);
+#ifdef GLORA_C3_STREAM
+          saved |= peakQuality << 9;
+#endif
+          peaks[cached++] = peak < 0 ? peak : saved;
 #else
           peaks[cached++] = tone(off);
 #endif
@@ -380,6 +476,18 @@ struct Mini {
         for (int j = 0; j < rows && used + j < 9 + 2 * len; j++) {
           service();
           if (nib[used + j] & 128) {
+#ifdef GLORA_C3_STREAM
+            bool tail = used + j >= 1 + 2 * len;
+            bool single = true;
+            for (int r = j + 1; r < rows && used + r < 9 + 2 * len; ++r)
+              if (nib[used + r] & 128) single = false;
+            service();
+            if (single && !(tail && repairedTail) && restoreErasure(k, cfo, j, used, cw)) {
+              repairedTail |= tail;
+              ++recovered;
+              continue;
+            }
+#endif
             parityFailed = true;
             return false;
           }
@@ -405,6 +513,9 @@ struct Mini {
       }
       if (circular && used == 0)
         headerAt = begin;
+#ifdef GLORA_C3_STREAM
+      if (!used) service();
+#endif
       used += rows;
     }
     service();
@@ -449,12 +560,26 @@ struct Mini {
   int length;
   // Compare adjacent symbols in the stored stream. Cost is linear in skipped samples.
   // Quantized codes retain the sign. First differences remove constant offsets.
+  IQ fftInput(unsigned i) const {
+#ifdef GLORA_C3_STREAM
+    IQ z = code(i);
+    return {z.x * 2, z.y * 2};
+#else
+    unsigned v = reinterpret_cast<const uint8_t *>(samples)[i];
+    return {tables->val[v & 15], tables->val[v >> 4]};
+#endif
+  }
   IQ code(int i) const {
+#ifdef GLORA_C3_STREAM
+    uint16_t pair = history(i);
+    return {int8_t(pair), int8_t(pair >> 8)};
+#else
     const int8_t *p = (const int8_t *)samples;
     if (!tiny)
       return {p[2 * i], p[2 * i + 1]};
     uint8_t b = p[i];
     return {(b & 8) ? -int(b & 7) : int(b & 7), (b & 128) ? -int((b >> 4) & 7) : int((b >> 4) & 7)};
+#endif
   }
   int hint(int from) {
     int lag = 2 * N, hits = 0;
@@ -537,6 +662,9 @@ struct Mini {
           ref = tone(at + 8 * N);
         if (decodeAt(at, ref))
           return true;
+#ifdef GLORA_C3_STREAM
+        if (cannotRetry(at)) return false;
+#endif
         if (crcFailed >= 2) {
           ++badCrc;
           return false;
@@ -579,6 +707,9 @@ struct Mini {
           continue;
         if (decodeAt(at, ref))
           return true;
+#ifdef GLORA_C3_STREAM
+        if (cannotRetry(at)) return false;
+#endif
         if (circular && crcFailed) {
           ++badCrc;
           return false;

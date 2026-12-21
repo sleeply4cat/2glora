@@ -45,7 +45,8 @@ struct PayloadClock {
 
   // Three equally spaced projections. Two on the same side give the tone
   // slope; subtracting that slope across the wrap leaves only timing error.
-  inline __attribute__((always_inline)) void observe(int a, int b, int c, bool early, int shift, int n) {
+  inline __attribute__((always_inline)) void observe(int a, int b, int c, bool early, int shift, int n,
+                                                     bool narrowSF8 = false) {
     int slope = wrap(early ? c - b : b - a);
     if (abs(slope) > 8000) return;
     int jump = wrap((early ? b - a : c - b) - slope);
@@ -59,8 +60,15 @@ struct PayloadClock {
     // A displaced window also moves the dechirped tone. Remove that
     // contribution before refining the derotation (128 units per bin).
     int residual = 4 * slope + jump;
-    if (abs(residual) < 24576) carrier += residual / 16;
-    if (carrier > 16384) carrier = 16384;
-    if (carrier < -16384) carrier = -16384;
+    if (abs(residual) < 24576) carrier += residual / (narrowSF8 ? 4 : 16);
+#ifdef GLORA_C3_STREAM
+    // A 62.5 kHz SF8 bin is only 244 Hz. Let the digital rotation
+    // follow a longer excursion inside this packet. Reset at decodeAt.
+    int bound = narrowSF8 ? 4 * 65536 : 65536;
+#else
+    constexpr int bound = 16384;
+#endif
+    if (carrier > bound) carrier = bound;
+    if (carrier < -bound) carrier = -bound;
   }
 };

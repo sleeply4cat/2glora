@@ -4,10 +4,35 @@
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "soc/sens_struct.h"
+
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "modem.h"
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+#include "c3_radio.h"
+#include "esp_cpu.h"
+#include "driver/temperature_sensor.h"
+#include "hal/usb_serial_jtag_ll.h"
+#define BOARD_NAME "2glora ESP32-C3"
+#define cpu_cycles esp_cpu_get_cycle_count
+#define kiss_level c3_level
+static int kiss_packet_level(const struct glora_signal *sig) { return sig->rssi; }
+static int serial_try_read(void)
+{
+    uint8_t b;
+    return usb_serial_jtag_ll_read_rxfifo(&b, 1) ? b : -1;
+}
+static bool serial_try_write(const uint8_t *p, size_t n)
+{
+    if (!usb_serial_jtag_ll_txfifo_writable()) return false;
+    unsigned written = usb_serial_jtag_ll_write_txfifo(p, n);
+    usb_serial_jtag_ll_txfifo_flush();
+    return written == n;
+}
+#else
+#define BOARD_NAME "2glora ESP32-S3"
+#include "soc/sens_struct.h"
 #include "s3_radio.h"
 #include "control.h"
 #include "capture.h"
@@ -17,13 +42,13 @@
 #include "platform.h"
 #include "radio.h"
 #include "stream.h"
-#include "modem.h"
 
 extern unsigned kiss_tx_code(int);
 extern void kiss_power_reset(void);
 extern void kiss_sample(unsigned, bool);
 extern int kiss_level(bool);
 extern int kiss_packet_level(const struct glora_signal *);
+#endif
 static glora_config phy;
 
 static kiss_radio profile = KISS_DEFAULT_RADIO;
@@ -32,7 +57,8 @@ static bool retune = true, restarting;
 static const uint8_t *packet;
 static uint8_t packet_length;
 static int completion;
-static lora_result incoming[2];
+typedef struct { uint8_t len, payload[255]; int16_t snr_db_q2; int32_t cfo_hz; } Frame;
+static Frame incoming[2];
 static struct glora_signal signals[2];
 static unsigned head, tail, errors;
 static int32_t last_cfo;
@@ -41,9 +67,27 @@ static uint32_t last_frame;
 static int16_t temperature;
 static bool cooling;
 static uint32_t sampled_at;
-static unsigned sample_count, sample_sum;
+
 enum { STOP_TENTHS = 850, RESUME_TENTHS = 750 };
 
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+static void sample_temperature(void)
+{
+    static temperature_sensor_handle_t sensor;
+    float value;
+    temperature = INT16_MIN;
+    if (!sensor) {
+        temperature_sensor_config_t cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(20, 100);
+        ESP_ERROR_CHECK(temperature_sensor_install(&cfg, &sensor));
+        ESP_ERROR_CHECK(temperature_sensor_enable(sensor));
+    }
+    if (temperature_sensor_get_celsius(sensor, &value) == ESP_OK)
+        temperature = lroundf(value * 10);
+    sampled_at = esp_timer_get_time() / 1000;
+}
+#define poll_temperature sample_temperature
+#else
+static unsigned sample_count, sample_sum;
 static void update_temperature(unsigned raw)
 {
     temperature = raw && raw < 4080 ? lroundf(raw * (4.386f / 16) + 73.6f) : INT16_MIN;
@@ -76,6 +120,7 @@ static void poll_temperature(void)
     if (++sample_count == 16) update_temperature(sample_sum);
 }
 
+#endif
 static uint32_t milliseconds(void) { return esp_timer_get_time() / 1000; }
 static bool busy(void) { return cooling || glora_busy() != 0; }
 static void reset_gain(void) { retune = true; }
@@ -91,10 +136,15 @@ static size_t write_usb(const uint8_t *bytes, size_t length)
 
 static bool configure(const kiss_radio *config)
 {
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+    if (config->power < -5 || config->power > 20) return false;
+    phy = *config;
+#else
     unsigned code = kiss_tx_code(config->power);
     if (!code) return false;
     phy = *config;
     phy.power = code;
+#endif
     if (profile.sf != config->sf) retune = true;
     if (profile.hz != config->hz || profile.bandwidth != config->bandwidth) {
         retune = true;
@@ -139,7 +189,7 @@ static int telemetry(uint8_t command, uint8_t permissions, uint8_t *reply)
 }
 
 static const kiss_driver driver = {
-    "2glora ESP32-S3", milliseconds, write_usb, random_bytes, configure, busy,
+    BOARD_NAME, milliseconds, write_usb, random_bytes, configure, busy,
     stage, reset_gain, reboot, telemetry, poll_tx, kiss_level
 };
 
@@ -151,7 +201,7 @@ static void IRAM_ATTR record(const uint8_t *data, unsigned length, const struct 
         __atomic_fetch_add(&errors, 1, __ATOMIC_RELAXED);
         return;
     }
-    lora_result *out = &incoming[next % 2];
+    Frame *out = &incoming[next % 2];
     out->len = length;
     signals[next % 2] = *signal;
     out->snr_db_q2 = signal->snr_q2;
@@ -166,11 +216,13 @@ static bool poll_modem(void)
     uint32_t now = cpu_cycles();
     if (now - last < 60000) return false;
     last = now;
+#ifndef CONFIG_IDF_TARGET_ESP32C3
     static uint32_t sampled;
     if (!cooling && !retune && !packet && now - sampled >= 1200000) {
         sampled = now;
         kiss_sample(profile.bandwidth, !busy() && head == tail);
     }
+#endif
     unsigned seen = __atomic_load_n(&errors, __ATOMIC_RELAXED);
     while (counted != seen) {
         counted++;
@@ -178,7 +230,7 @@ static bool poll_modem(void)
     }
     unsigned index = __atomic_load_n(&tail, __ATOMIC_RELAXED);
     if (index != __atomic_load_n(&head, __ATOMIC_ACQUIRE)) {
-        lora_result *frame = &incoming[index % 2];
+        Frame *frame = &incoming[index % 2];
         int snr = frame->snr_db_q2;
         last_cfo = frame->cfo_hz;
         last_frame = milliseconds();
@@ -201,7 +253,9 @@ static bool poll_modem(void)
 
 static bool tune(void)
 {
+#ifndef CONFIG_IDF_TARGET_ESP32C3
     kiss_power_reset();
+#endif
     return glora_configure(&phy, 0);
 }
 
@@ -262,10 +316,13 @@ void app_main(void)
         }
         if (packet) {
             uint32_t stats;
-            completion = glora_send(&phy, packet, packet_length, &stats) == CTL_OK;
+            completion = glora_send(&phy, packet, packet_length, &stats) == GLORA_OK;
             packet = NULL;
             kiss_tick();
         }
         if (glora_poll(0)) vTaskDelay(pdMS_TO_TICKS(100));
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+        else vTaskDelay(1);  // Let the idle task feed its watchdog.
+#endif
     }
 }

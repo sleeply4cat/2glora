@@ -305,6 +305,11 @@ _Static_assert(!LORA_DETECT_AC && LORA_FFTN == LORA_N && LORA_SYNC_BERNIER,
 #define SPECTRAL_SFD_FIRST_POWER 16.0f
 #define SPECTRAL_SFD_RETRY_POWER 10.0f
 #define SPECTRAL_PHASE LORA_FFT_AES3
+#if SPECTRAL_PHASE && defined(LORA_RX_CFO_BRANCH) && LORA_RX_PRECISION
+#define RX_OUTER_BAND 1
+#else
+#define RX_OUTER_BAND 0
+#endif
 #define RX_PHASE_RETRY (LORA_RX_COHERENT && SPECTRAL_PHASE && LORA_SYNC_BERNIER && LORA_SPECTRAL_RX)
 #define RX_PAIR_RETRY (RX_PHASE_RETRY && LORA_RX_SYNC_TAIL && LORA_RX_REFINE_SYNC)
 #define RX_PREFIX_RETRY (RX_PAIR_RETRY && LORA_RX_Q15 && LORA_RX_IMPULSE)
@@ -369,6 +374,9 @@ enum saved_frame_kind { SAVE_NONE, SAVE_NO_CRC, SAVE_REPAIRED };
 
 struct rx_candidate {
     unsigned pending, stage, phase, cand, phase_first;
+#if RX_OUTER_BAND
+    unsigned opposite_phase;
+#endif
     uint32_t t_app, t_app0;
     float lam, lam0, lam_ref, cfo_hz, snr_db, quality;
 #if LORA_SYNC_BERNIER
@@ -712,6 +720,10 @@ struct demod_state {
      * vector unit reads whole 16-byte vectors, up to eight words past the
      * run: the last eight words are padding (LORA_FEED_PIE). */
     int32_t hist[72];
+#if RX_OUTER_BAND
+    int quadrature, pair_energy;
+    unsigned wide_windows;
+#endif
     int32_t ftap[LORA_DEC_TAPS]; /* the FIR taps, Q15, both halves alike */
     int32_t dc_i, dc_q;          /* the DC estimate from the first 1024 samples */
 #if LORA_RX_PRECISION
@@ -1215,6 +1227,10 @@ static void demod_reset(void)
     dm.history_pos = 0;
 #endif
     dm.feed_k = 0;
+#if RX_OUTER_BAND
+    dm.quadrature = dm.pair_energy = 0;
+    dm.wide_windows = 0;
+#endif
 #if LORA_AGC
     dm.agc_k = 0;
     dm.dc_k = 0;
@@ -1859,6 +1875,29 @@ static void feed_sample(int xr, int xi)
     }
 #endif
     dm.hist[p] = dm.hist[p + 32u] = (int32_t)((uint32_t)(uint16_t)a | ((uint32_t)(uint16_t)b << 16));
+#if RX_OUTER_BAND
+    /* The quadrature component of lag-one correlation is small for
+     * symmetric noise. Estimate its absolute magnitude over a fixed block
+     * before detection, independent of chirp boundaries and decoder state.
+     * Only the estimator subsamples. Both FIR paths consume all input.
+     * The normalized lag magnitude must exceed 0.4 (pair_energy
+     * contains both samples). Hold across three block boundaries. */
+    if (bandwidth_hz == NBLORA_BW_DEFAULT && (k & 3u) == 3u) {
+        uint32_t prev = (uint32_t)dm.hist[p - 1u];
+        int x = (int16_t)prev >> 3, y = (int16_t)(prev >> 16) >> 3;
+        int u = a >> 3, v = b >> 3;
+        dm.quadrature += x * v - y * u;
+        dm.pair_energy += x * x + y * y + u * u + v * v;
+        if ((k & (2u * RX_N - 1u)) == 2u * RX_N - 1u) {
+            int q = dm.quadrature;
+            if ((q < 0 ? -q : q) > dm.pair_energy / 5)
+                dm.wide_windows = 3;
+            else if (dm.wide_windows)
+                --dm.wide_windows;
+            dm.quadrature = dm.pair_energy = 0;
+        }
+    }
+#endif
     dm.feed_k++;
     LORA_COST_SAMPLE();
 
@@ -1873,6 +1912,16 @@ static void feed_sample(int xr, int xi)
     feed_fir_scalar(hp, &ai, &aq);
 #endif
 #if LORA_RX_PRECISION
+#if RX_OUTER_BAND
+    /* Mix the low-pass output with its group-delay matched input.
+     * Both responses are symmetric about DC. Keep the same clock, LO,
+     * sample count, passband gain at DC and Q15 accumulator scale. */
+    if (dm.wide_windows) {
+        uint32_t center = (uint32_t)hp[-(int)FIR_DELAY];
+        ai = (ai >> 1) + (int16_t)center * 16384;
+        aq = (aq >> 1) + (int16_t)(center >> 16) * 16384;
+    }
+#endif
     if (dm.compact_history) {
         /* 77/128 is about 0.60. Shift first to fit the 32-bit product. */
         ai = (ai >> 7) * 77;
@@ -2440,7 +2489,23 @@ static void commit_result(const lora_result *candidate, uint32_t end)
         int32_t dt = (int32_t)(sync - dm.result_sync[i]);
         int32_t df = candidate->cfo_hz - previous->cfo_hz;
         int32_t bin_hz = LIVE_BW_HZ / RX_N;
+#if RX_OUTER_BAND
+        /* Independent alignments of the same CRC frame can differ
+         * by slightly over one bin even at the same sync instant. */
+        if (bandwidth_hz == NBLORA_BW_DEFAULT && (candidate->flags & LORA_RESULT_CRC_OK))
+            bin_hz *= 2;
+#endif
         int same_grid = dt >= -3 && dt <= 3 && df >= -bin_hz && df <= bin_hz;
+#if RX_OUTER_BAND
+        /* Decimation to one sample per chip aliases carriers one BW apart.
+         * Require the same sync instant, a full CRC payload comparison below
+         * and agreement within one bin after folding this ambiguity. */
+        if (!same_grid && dt == 0 && bandwidth_hz == NBLORA_BW_DEFAULT &&
+            candidate->len >= 8u && (candidate->flags & LORA_RESULT_CRC_OK)) {
+            int32_t residual = (df < 0 ? -df : df) - (int32_t)LIVE_BW_HZ;
+            same_grid = residual >= -bin_hz / 2 && residual <= bin_hz / 2;
+        }
+#endif
 #if SPECTRAL_PHASE && defined(LORA_RX_CFO_BRANCH)
         /* Two SFD peaks can place the same upchirp on different timing
          * grids. One chip of delay then adds one bin of carrier. Check
@@ -3250,6 +3315,10 @@ static RX_APP_CODE void pending_finish(void)
         if (offset > half / 2 || offset < -half / 2)
             branch = offset > 0 ? half : -half;
         float carrier = lora_wrapf(rx->tone + rx->u + (float)branch, (float)RX_N);
+#if RX_OUTER_BAND
+        if (rx->opposite_phase)
+            carrier += carrier < 0.0f ? RX_N : -(float)RX_N;
+#endif
         candidate.cfo_hz = (int32_t)lora_lrintf(carrier * (LIVE_BW_HZ / RX_N));
     }
 #endif
@@ -3335,10 +3404,18 @@ static const int8_t *clock_window(uint32_t at, unsigned phase, int fraction)
     int8_t *corrected = spectral_work.clock_corrected;
     float f = (float)fraction / 1024.0f;
     float h = f * (1.0f - f);
-    const int a = lora_lrintf(-512.0f * h * (1.0f - f));
+    int a = lora_lrintf(-512.0f * h * (1.0f - f));
     const int d = lora_lrintf(-512.0f * h * f);
-    const int c = lora_lrintf(1024.0f * f * (1.0f + (1.0f - f) * (-0.5f + 1.5f * f)));
+    int c = lora_lrintf(1024.0f * f * (1.0f + (1.0f - f) * (-0.5f + 1.5f * f)));
     const int b = 1024 - a - c - d;
+#if RX_OUTER_BAND
+    /* Carriers one BW apart agree on the chip grid and differ by
+     * half a turn on the other grid. Align only the interpolator taps. */
+    if (rx->opposite_phase) {
+        a = -a;
+        c = -c;
+    }
+#endif
     for (unsigned j = 0; j < 2u * RX_N; j++) {
         int sample = (a * odd[j] + b * even[j] + c * odd[j + 2u] + d * even[j + 2u] + 512) >> 10;
         if (sample < -127)
@@ -4311,6 +4388,70 @@ static RX_APP_CODE unsigned sfd_pair_peak(void)
 }
 #endif
 
+#if RX_OUTER_BAND
+/* An up/down FFT pair locates the carrier modulo half a bandwidth.
+ * A half-band ambiguity moves the predicted chirp wrap by half a
+ * symbol. The half-chip cross product then changes sign on one side
+ * of the wrap. A whole bandwidth flips both signs. Use two projections
+ * a quarter turn apart, retaining the chip-rate FFT convention. */
+static RX_APP_CODE void resolve_half_chips(void)
+{
+    int real[2] = {0}, imag[2] = {0};
+    int delay = lora_lrintf(rx->fc - rx->tone);
+    unsigned at = rx->t_grid + RX_N + RX_BIN(delay);
+    for (unsigned j = 0; j < (rx->lead > 3u ? 2u : 1u); ++j, at += RX_N) {
+        const int8_t *a = history_samples(dm.ring[0], at, RX_N, spectral_work.clock_seam[0]);
+        const int8_t *b = history_samples(dm.ring[1], at, RX_N, spectral_work.clock_seam[1]);
+        for (unsigned half = 0; half < 2u; ++half) {
+            for (unsigned i = half * RX_N; i < (half + 1u) * RX_N; i += 2u) {
+                real[half] += a[i] * b[i] + a[i + 1] * b[i + 1];
+                imag[half] += a[i] * b[i + 1] - a[i + 1] * b[i];
+            }
+        }
+    }
+    float co, si;
+    lora_cossin((float)M_PI * (rx->fc / RX_N - 0.25f), &co, &si);
+    float first = real[0] * co + imag[0] * si;
+    float second = imag[1] * co - real[1] * si;
+    rx->opposite_phase = rx->fc >= 0.0f ? first < 0 : second < 0;
+    if ((first < 0) != (second < 0))
+        rx->fc += rx->fc < 0 ? RX_N * 0.5f : -0.5f * RX_N;
+    rx->u = lora_wrapf(rx->fc - rx->tone, (float)RX_N);
+}
+
+/* Coarse sync search can lock one symbol early or late near BW/2.
+ * Compare the first sync tone on the two adjacent candidate grids.
+ * A cyclic shift of the conjugate chirp supplies the integer-bin
+ * reference. No new FFT or additional acquisition buffer is needed. */
+static RX_APP_CODE void verify_sync_position(void)
+{
+    int step = rx->u > 0 ? -(int)RX_N : (int)RX_N;
+    uint32_t start = rx->t_app + rx->lead * RX_N;
+    unsigned bin = RX_BIN((int)lora_lrintf(rx->tone + rx->a + rx->s + 0.5f * rx->phase_first) +
+                          ((RX_DSP.sync_word & 240u) >> 1));
+    float score[2] = {0};
+    for (unsigned j = 0; j < 2; ++j) {
+        uint32_t at = start + j * (uint32_t)step;
+        if (!ring_holds(at) || (int32_t)(dm.write_abs - at) < (int)RX_N)
+            break;
+        const int8_t *x = history_samples(dm.ring[rx->phase_first], at, RX_N, win_gather);
+        int re = 0, im = 0;
+        for (unsigned i = 0; i < RX_N; i += 2u) {
+            int a = x[2u * i], b = x[2u * i + 1u];
+            unsigned k = 2 * RX_BIN(i + bin);
+            int c = RX_DSP.q_down[k], d = RX_DSP.q_down[k + 1u];
+            re += a * c - b * d;
+            im += b * c + a * d;
+        }
+        score[j] = (float)re * re + (float)im * im;
+    }
+    if (score[1] > 2.0f * score[0]) {
+        rx->t_grid += (uint32_t)step;
+        grid_place();
+    }
+}
+#endif
+
 /* The SFD: preamble + sync word symbols in, two down-chirps. The first must
  * dechirp to a peak with the up-chirp as reference. */
 static RX_APP_CODE int sfd_step(void)
@@ -4408,14 +4549,18 @@ static RX_APP_CODE int sfd_step(void)
     rx->u = 0.5f * lora_wrapf(d - rx->tone, (float)RX_N);
     rx->fc = lora_wrapf(0.5f * (d + rx->tone), RX_N / 2.0f);
 #if SPECTRAL_PHASE && defined(LORA_RX_CFO_BRANCH)
-    /* Near BW/4 the carrier can wrap by half a band. On a strong
-     * preamble, measure the sign of the half-chip phase advance over
-     * up to three chirps. Keep the narrow-band fallback elsewhere. */
-    /* The folded magnitude falls again beyond BW/4. At 125 kHz a
-     * 42 kHz offset appears as -20.5 kHz. Check the branch out to
-     * 0.38 BW while leaving the other capture rates unchanged. */
+    /* Keep the old narrow-band path and weak-signal thresholds. */
+#if RX_OUTER_BAND
+    rx->opposite_phase = 0;
+#endif
     float branch_min = bandwidth_hz == NBLORA_BW_DEFAULT ? 0.12f : 0.185f;
     int edge = rx->snr_db >= 0.0f && fabsf(rx->fc) > RX_N * branch_min;
+#if RX_OUTER_BAND
+    int strong = bandwidth_hz == NBLORA_BW_DEFAULT && rx->snr_db >= 0.0f;
+    if (strong && rx->lead >= 3u && ring_holds(rx->t_grid + RX_N)) {
+        resolve_half_chips();
+    } else
+#endif
     if ((edge || (bandwidth_hz == NBLORA_BW_NARROW && fabsf(rx->fc) > RX_N * 0.10f)) &&
         rx->lead >= 3u && ring_holds(rx->t_grid + RX_N)) {
         int re = 0, im = 0;
@@ -4443,6 +4588,10 @@ static RX_APP_CODE int sfd_step(void)
 #endif
     rx->cfo_hz = rx->fc * (LIVE_BW_HZ / RX_N);
     grid_place();
+#if RX_OUTER_BAND
+    if (strong && fabsf(rx->u) > 0.25f * RX_N)
+        verify_sync_position();
+#endif
     rx->stage = P_SFD2;
     TRACE("lora: sfd tone %.3f at chip %u: timing %.3f chips, carrier %+.0f Hz\n", d, sfd, rx->u, rx->cfo_hz);
 #else
@@ -4566,6 +4715,25 @@ static RX_APP_CODE int clock_step_packet(void)
         rx->clock_up = carrier * weight - rx->clock_delay;
         rx->clock_ref = (float)rx->lead + 4.25f - 0.5f * (float)(rx->lam_r - 1u);
     }
+#if RX_OUTER_BAND
+    /* Magnitude peaks can be biased by the missing end of a chirp.
+     * On clean trains, the half-symbol phase difference measures the
+     * residual up-tone and the inter-symbol phase its fractional carrier.
+     * Reconstruct timing from their difference for this candidate only. */
+    if (bandwidth_hz == NBLORA_BW_DEFAULT && rx->snr_db >= 0.0f &&
+        (rx->opposite_phase || fabsf(rx->fc) > RX_N * 0.18f) &&
+        band_noise < 0.015f && carrier_noise < 0.02f) {
+        float tone_error = 2.0f * band[n / 2u] - up * (float)(n / 2u + 1u);
+        float carrier_error_bins = lora_wrapf(advance[intervals / 2u] - rx->fc, 1.0f);
+        float timing_error = carrier_error_bins - tone_error;
+        if (fabsf(tone_error) < 0.85f && fabsf(timing_error) < 0.75f) {
+            rx->tone += tone_error;
+            rx->fc += carrier_error_bins;
+            rx->u += timing_error;
+            grid_place();
+        }
+    }
+#endif
     TRACE("clock n=%u up=%+.5f carrier=%+.5f delay=%+.2f ppm (%.4f/%.4f) used=%d\n",
           n, up, carrier, delay * (1000000.0f / RX_N), band_noise, carrier_noise, rx->clock_up != 0.0f);
     symbols_start();
@@ -4624,7 +4792,8 @@ static RX_APP_CODE int sfd2_step(void)
     rx->u = 0.5f * lora_wrapf(d - t, (float)RX_N) + move;
     rx->fc = lora_wrapf(0.5f * (d + t), RX_N / 2.0f);
 #if SPECTRAL_PHASE && defined(LORA_RX_CFO_BRANCH)
-    if (bandwidth_hz == NBLORA_BW_NARROW || (rx->snr_db >= 0.0f && fabsf(rx->fc) > RX_N * 0.18f))
+    if (bandwidth_hz == NBLORA_BW_NARROW || (rx->snr_db >= 0.0f &&
+        ((RX_OUTER_BAND && bandwidth_hz == NBLORA_BW_DEFAULT) || fabsf(rx->fc) > RX_N * 0.18f)))
         rx->fc += lora_lrintf((t - rx->fc) / (RX_N * 0.5f)) * (RX_N * 0.5f);
 #endif
     rx->cfo_hz = rx->fc * (LIVE_BW_HZ / RX_N);

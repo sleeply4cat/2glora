@@ -1,5 +1,8 @@
-#include "modem.h"
 #ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#include "modem.h"
+#if defined(ESP_PLATFORM) && !defined(CONFIG_IDF_TARGET_ESP32C3)
 #include "iq_frame.h"
 #endif
 #include <KissModem.h>
@@ -61,7 +64,7 @@ public:
     int getNoiseFloor() const override { return io->level ? io->level(true) : -128; }
     float packetScore(float, int) override { return 0; }
     uint32_t getEstAirtimeFor(int size) override {
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) && !defined(CONFIG_IDF_TARGET_ESP32C3)
         const iq_profile phy{active.sf, active.bandwidth, active.cr};
         return iq_airtime_ms(&phy, size);
 #else

@@ -6,6 +6,8 @@ The radio uses undocumented hardware interfaces. Reception depends on oscillator
 
 Interoperability is still experimental. In particular, reception from ESP8266 to ESP32-S3 can be unreliable at SF6 or 62.5 kHz. MeshCore delivery and acknowledgements can require retries. A successful build does not establish link reliability.
 
+An [experimental ESP32-C3 port](core/esp32c3/README.md) includes a standalone packet console and all three MeshCore roles. Build it locally with native USB Serial/JTAG.
+
 ## Download firmware
 
 Download individual binaries from the [nightly prerelease](https://github.com/sleeply4cat/2glora/releases/tag/nightly), updated after successful builds of `master`. Tags matching `v*` publish separate [versioned releases](https://github.com/sleeply4cat/2glora/releases). To verify a nightly download on Linux, save the binary and [`SHA256SUMS`](https://github.com/sleeply4cat/2glora/releases/download/nightly/SHA256SUMS) in the same directory and run `sha256sum --ignore-missing -c SHA256SUMS`.
