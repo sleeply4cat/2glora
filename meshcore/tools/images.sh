@@ -6,14 +6,28 @@ if [[ $1 == verify ]]; then
     cd "${2:?output directory required}"
     images=()
     for role in companion repeater kiss; do
-        images+=("mc-$role-esp8266.bin" "mc-$role-s3-merged.bin" "mc-$role-s3-0x10000.bin")
-        cmp -i 65536:0 "mc-$role-s3-merged.bin" "mc-$role-s3-0x10000.bin"
+        images+=("mc-$role-esp8266.bin")
+        for board in s3 c3; do
+            images+=("mc-$role-$board-merged.bin" "mc-$role-$board-0x10000.bin")
+        done
     done
     for image in "${images[@]}"; do
         test -s "$image" || { echo "Missing $image" >&2; exit 1; }
     done
     files=(*.bin)
     test "${#files[@]}" -eq "${#images[@]}" || { echo "Unexpected image" >&2; exit 1; }
+    # The ESP image header stores the little-endian chip ID at byte 12.
+    for board in s3 c3; do
+        case "$board" in s3) chip=0900 ;; c3) chip=0500 ;; esac
+        for role in companion repeater kiss; do
+            base="mc-$role-$board"
+            for file in "$base-merged.bin" "$base-0x10000.bin"; do
+                id=$(od -An -tx1 -j12 -N2 "$file" | tr -d '[:space:]')
+                [[ "$id" == "$chip" ]] || { echo "Wrong chip in $file" >&2; exit 1; }
+            done
+            cmp -i 65536:0 "$base-merged.bin" "$base-0x10000.bin"
+        done
+    done
     sha256sum *.bin > SHA256SUMS
     sha256sum -c SHA256SUMS
     exit

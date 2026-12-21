@@ -5,6 +5,8 @@ version, register addresses, ROM calls, SRAM layout and 160 MHz CPU clock are
 part of this port. Native USB carries the console, KISS and Companion
 protocols. The radio and Repeater forwarding run without a USB host.
 
+For Companion, Repeater and KISS, download the `-c3-` images from [Releases](https://github.com/sleeply4cat/2glora/releases/latest). See the [flash addresses](../../README.md#installation).
+
 ## Build and install
 
 After the repository bootstrap, run from the firmware repository root.

@@ -49,6 +49,9 @@ jobs:
           - {board: s3, target: mc-repeater, project: meshcore, role: repeater}
           - {board: s3, target: mc-kiss, project: meshcore, role: kiss}
           - {board: s3, target: esp32-s3, project: core/esp32s3}
+          - {board: c3, target: c3-companion, project: meshcore, role: companion}
+          - {board: c3, target: c3-repeater, project: meshcore, role: repeater}
+          - {board: c3, target: c3-kiss, project: meshcore, role: kiss}
           - {board: esp8266, target: mc-companion, project: meshcore/variants/2glora_8266, role: companion}
           - {board: esp8266, target: mc-repeater, project: meshcore/variants/2glora_8266, role: repeater}
           - {board: esp8266, target: kiss-iq, project: meshcore/variants/2glora_8266, role: kiss}
@@ -75,13 +78,13 @@ jobs:
       - name: Build firmware
         shell: bash
         run: |
-          if [[ "$BOARD" == s3 ]]; then
+          if [[ "$BOARD" == s3 || "$BOARD" == c3 ]]; then
             "$PROJECT/pio.sh" run -e "$TARGET"
           else
             .venv/bin/pio run -d "$PROJECT" -e "$TARGET"
           fi
-      - name: Install ESP32-S3 image tools
-        if: matrix.role && matrix.board == 's3'
+      - name: Install ESP32 image tools
+        if: matrix.role && matrix.board != 'esp8266'
         run: .venv/bin/python -m pip install esptool==5.7.0
       - name: Package firmware
         if: matrix.role
@@ -95,11 +98,11 @@ jobs:
         if: matrix.role
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ env.IMAGE }}${{ matrix.board == 's3' && '-merged' || '' }}.bin
+          path: ${{ env.IMAGE }}${{ matrix.board != 'esp8266' && '-merged' || '' }}.bin
           archive: false
           if-no-files-found: error
       - name: Upload application
-        if: matrix.role && matrix.board == 's3'
+        if: matrix.role && matrix.board != 'esp8266'
         uses: actions/upload-artifact@v7
         with:
           path: ${{ env.IMAGE }}-0x10000.bin
@@ -138,17 +141,19 @@ jobs:
           fi
           base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag"
           {
-            echo '| MeshCore | ESP32-S3 first install | ESP32-S3 update | ESP8266 |'
+            echo '| MeshCore | ESP32-S3 | ESP32-C3 | ESP8266 |'
             echo '| --- | --- | --- | --- |'
             for role in companion repeater kiss; do
               label=${role^}
               if [[ "$role" == kiss ]]; then label=KISS; fi
-              echo "| $label | [Full image]($base/mc-$role-s3-merged.bin) | [Application]($base/mc-$role-s3-0x10000.bin) | [Full image]($base/mc-$role-esp8266.bin) |"
+              echo "| $label | [Install]($base/mc-$role-s3-merged.bin) · [Update]($base/mc-$role-s3-0x10000.bin) | [Install]($base/mc-$role-c3-merged.bin) · [Update]($base/mc-$role-c3-0x10000.bin) | [Full image]($base/mc-$role-esp8266.bin) |"
             done
             echo
-            echo 'Flash full images at `0x0`. On ESP32-S3 this erases NVS. Keep the exact `-merged.bin` suffix for MeshCore Flasher.'
+            echo 'ESP32-S3 requires 2 MiB quad PSRAM. ESP32-C3 support is experimental.'
             echo
-            echo 'To update ESP32-S3 with the same partition layout, flash the application at `0x10000` without erasing flash.'
+            echo 'Flash full images at `0x0`. On ESP32-S3 and ESP32-C3 this erases NVS. Keep the exact `-merged.bin` suffix for MeshCore Flasher.'
+            echo
+            echo 'To update ESP32-S3 or ESP32-C3 with the same partition layout, flash the application at `0x10000` without erasing flash.'
             echo
             echo "[SHA256SUMS]($base/SHA256SUMS) · [Source ${GITHUB_SHA:0:8}]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA)"
           } > notes.md
