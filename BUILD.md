@@ -1,0 +1,36 @@
+# Build from source
+
+Use Linux, Git, GNU patch, Bash and Python 3.13 with venv. Run these commands in the repository root. PlatformIO downloads the board packages on the first build. The ESP32-S3 toolchain uses a separate PlatformIO installation directory.
+
+```sh
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+bash meshcore/tools/bootstrap.sh
+meshcore/pio.sh run -e mc-companion -e mc-repeater -e mc-kiss
+.venv/bin/pio run -d meshcore/variants/2glora_8266 -e mc-companion -e mc-repeater -e kiss-iq
+```
+
+The bootstrap script initializes the pinned MeshCore submodule and installs Crypto 0.4.0. Patches are applied to build copies. To restore the pinned upstream version after updating the parent checkout, run `git submodule update --init -- meshcore/upstream` with a clean submodule.
+
+CI also checks two development targets without publishing them. The ESP32-S3 SDK firmware uses its own command protocol and partition layout. The ESP8266 relay forwards raw packets under serial control. Neither runs MeshCore.
+
+```sh
+core/esp32s3/pio.sh run -e esp32-s3
+.venv/bin/pio run -d core/esp8266/modem -e relay
+```
+
+Images are written under the corresponding project's `.pio/build/<environment>/`. On ESP32-S3, the application image requires the matching bootloader and partition table. Use PlatformIO's upload target with the appropriate project, environment and explicit serial port. Building alone does not flash a board.
+
+## Checks and packaging
+
+After bootstrap, run `tests/check.sh` with a host C/C++ compiler to verify airtime, apply the patches for both boards and run the upstream KISS tests before and after patching. To package all six roles after building them, use the same script as CI.
+
+```sh
+.venv/bin/python -m pip install esptool==5.7.0
+for board in s3 esp8266; do
+    for role in companion repeater kiss; do
+        meshcore/tools/images.sh "$board" "$role" build/images
+    done
+done
+meshcore/tools/images.sh verify build/images
+```
