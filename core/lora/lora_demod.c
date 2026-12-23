@@ -2978,6 +2978,14 @@ static RX_APP_CODE int find_sync_step(void)
 #endif
 
 /* Walk back over whole preamble symbols while the dechirped peak stays. */
+#if LORA_SPECTRAL_RX
+static inline int short_narrow_train(void)
+{
+    return RX_SF == 6 && dm.preamble == 4u && bandwidth_hz == NBLORA_BW_NARROW &&
+           rx->observed >= dm.preamble;
+}
+#endif
+
 static RX_APP_CODE int scanback_step(void)
 {
     if (!ring_holds(rx->t_app)) {
@@ -3022,8 +3030,11 @@ static RX_APP_CODE int scanback_step(void)
     /* A burst can hide the end of a train that was already observed
      * further back. Bridge only the two windows needed for timing.
      * The sync word, header and mandatory payload CRC still have to pass. */
-    if (RX_SF >= 7 && rx->observed >= 3u && rx->lead < 2u &&
-        mag[k] <= required * noise) {
+    /* For a four-symbol SF6 train, only the window touching the
+     * sync word can be bridged, after observing the entire train. */
+    if (mag[k] <= required * noise &&
+        ((RX_SF >= 7 && rx->observed >= 3u && rx->lead < 2u) ||
+         (rx->lead == 0u && short_narrow_train()))) {
         rx->bridged = 1u;
         required = 3.0f;
     }
@@ -3318,7 +3329,18 @@ static RX_APP_CODE int sfd_step(void)
             float across = im * co - re * si;
             if (fabsf(across) > along)
                 rx->fc += across > 0 ? .5f * RX_N : -.5f * RX_N;
-        } else if ((rx->fc < 0 ? im : -im) > threshold) {
+        }
+#if RX_OUTER_BAND
+        /* Near the half-band ambiguity an extra partial chirp can
+         * bias the cross product. Resolve the two halves separately
+         * when the sign disagrees within the phase dead zone. */
+        else if (short_narrow_train() && rx->lead > dm.preamble &&
+                 fabsf(rx->fc) >= 0.25f * RX_N - 0.5f &&
+                 rx->fc * im < 0 && (im < 0 ? -im : im) <= threshold) {
+            resolve_half_chips();
+        }
+#endif
+        else if ((rx->fc < 0 ? im : -im) > threshold) {
             float delta = rx->fc < 0 ? RX_N * 0.5f : -0.5f * RX_N;
             rx->u += delta;
             rx->fc += delta;

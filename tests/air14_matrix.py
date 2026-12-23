@@ -74,10 +74,12 @@ if __name__ == "__main__":
             # Residual quarter-symbol alias at a 33-chip offset.
             rows.append((sf, b, cr, pr, 231, 3772316678, .16485511851994483, -3.538726349782058))
         if mode == "sync-edge" and sf == 6 and b == 62500:
-            # Keep exact noise, timing and payload for the five narrow
+            # Keep exact noise, timing and payload for the narrow
             # sync failures. Each row is CR index, preamble, length,
             # payload seed, carrier/BW and clock error in ppm.
             cases = [
+                (1, 4, 6, 3374923876, -0.256, -0.5532800219539524),
+                (3, 4, 3, 4200229510, 0.256, -7.300716969939689),
                 (3, 8, 186, 283572383, -0.256, -4.80886189622548),
                 (4, 4, 208, 3716466312, 0.256, 1.7769017722569789),
                 (1, 32, 246, 2141169218, -0.256, 2.9828925761315297),
