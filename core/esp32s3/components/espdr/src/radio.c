@@ -945,7 +945,9 @@ static unsigned receive_segments(struct raw_segment *segments, unsigned count, u
     unsigned end = 0;
     for (unsigned i = 0; i < count; i++) {
         const struct raw_segment *row = &segments[i];
-        if (row->end <= end || row->end > 80000000u || row->end - end > 164000u ||
+        /* SF8, 62.5 kHz, CR 4/8, 255 bytes and 255 preamble symbols
+         * take 128999168 samples at the 40 MHz DAC rate. */
+        if (row->end <= end || row->end > 130000000u || row->end - end > 164000u ||
             (int32_t)row->acceleration < -120000000 || (int32_t)row->acceleration > 120000000)
             return CTL_BAD_ARGUMENT;
         end = row->end;

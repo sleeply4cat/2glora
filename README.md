@@ -30,4 +30,6 @@ Choose **Companion** for a serial MeshCore client, **Repeater** for a standalone
 
 Use the same settings on both nodes. The default is **2447 MHz, SF7, 125 kHz, CR 4/5**. All roles use a 32-symbol preamble. Supported settings are SF6–8, CR 4/5–4/8 and bandwidths of 62.5, 125 and 203.125 kHz.
 
+For ESP32-S3, see [AIR14 receiver measurements](core/esp32s3/RESULTS.md) for packet lengths, sensitivity, collision recovery and processing time. At 203.125 kHz, sustained traffic can outpace decoding.
+
 [Credits and licenses](CREDITS.md)

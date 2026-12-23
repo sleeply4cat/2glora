@@ -15,6 +15,7 @@ int air14_stat(unsigned index, uint32_t *value);
  * Positions are absolute chip counts modulo 2^32. */
 unsigned air14_cursor(void);
 void air14_append(const uint8_t *x, const uint8_t *y);
+void air14_read_phase(unsigned at, unsigned phase, unsigned count, int8_t *dst);
 void air14_overrun(void);
 void air14_gap(void);
 
@@ -32,3 +33,7 @@ const lora_result *air14_result(unsigned index);
 lora_result *air14_push(void);
 void air14_publish(const uint8_t *data, unsigned n, unsigned start, unsigned phase, float snr, float bins,
                    float quality);
+/* SF7 PRE32, explicit sync 0x34. Call after reset, before the first chip. */
+void air14_start_coherent(void);
+void air14_bins(unsigned start, const int16_t *bins);
+void air14_residual_fft(const unsigned *src, int8_t *sample, int16_t *fft, int16_t *bins);

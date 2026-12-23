@@ -21,7 +21,9 @@
 static unsigned sf, chips, width, prefix;
 #define N (2u * chips)
 #define POOL_BYTES 913408u
-#define POOL_ROWS (POOL_BYTES / (4 * chips))
+#define SEARCH_BYTES 65536u
+static unsigned coherent_profile, narrow_profile;
+#define POOL_ROWS ((ARENA_BYTES - 4u * history - (coherent_profile ? SEARCH_BYTES : 0)) / (4u * chips))
 static uint16_t rev[512];
 static uint8_t whitening[256], codes[4][16];
 static uint8_t basis_store[4][56][16], other[56][4];
@@ -89,12 +91,18 @@ typedef struct {
     uint8_t d[8];
 } word;
 typedef struct {
-    pair a[512], rot[512], tw[512], chirp[512];
+    union {
+        pair a[512];
+        int16_t packed[2048];
+    };
+    pair rot[512], tw[512], chirp[512];
     float (*score)[256];
     float (*by_bits)[256];
     path picked;
     float diff[60];
     word best;
+    unsigned joint;
+    float raw_cost;
 
 } workspace;
 static inline pair mul(pair a, pair b) { return (pair){a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r}; }
@@ -240,6 +248,21 @@ static __attribute__((noinline)) void IRAM_ATTR basis_step(workspace *w, search_
                         score += w->by_bits[h][bits[h]];
                     if (score <= high)
                         continue;
+                    if (w->joint) {
+                        pair z[2] = {{0}};
+                        for (unsigned h = 0; h < 8; h++) {
+                            z[h / 4].r += w->score[h][128 + bits[h]];
+                            z[h / 4].i += w->by_bits[h][128 + bits[h]];
+                        }
+                        float r = z[0].r + z[1].r, i = z[0].i + z[1].i;
+                        float joint = 0.850000f * score + 0.075000f * sqrtf(r * r + i * i) +
+                                      0.075000f * (sqrtf(z[0].r * z[0].r + z[0].i * z[0].i) +
+                                                   sqrtf(z[1].r * z[1].r + z[1].i * z[1].i));
+                        if (joint <= high)
+                            continue;
+                        w->raw_cost = score;
+                        score = joint;
+                    }
                     high = score;
                     q->winner = b;
                     selected[0] = vi;
@@ -253,37 +276,57 @@ static __attribute__((noinline)) void IRAM_ATTR basis_step(workspace *w, search_
     q->high = high;
 }
 
-/* Punctured codes and the distinct CR 4/5 parity code. As for 4/8,
- * visit the three best legal values of each independent column. */
+/* Punctured codes and CR 4/5. Pack each generator row into the
+ * bytes of two words. XOR once per rank instead of once per column.
+ * Lower ranks cannot raise the bound. Preserve tie and summation order. */
 static void short_step(workspace *w, search_state *q, unsigned b)
 {
     const uint8_t *p = bases[b];
-    for (unsigned id = 0; id < 81; id++) {
-        unsigned x = id, v[4];
-        float limit = q->bound;
-        for (unsigned i = 0; i < 4; i++) {
-            v[i] = q->tops[p[i]][x % 3];
-            limit -= q->loss[p[i]][x % 3];
-            x /= 3;
-        }
-        if (limit + .0002f < q->high)
-            continue;
-        float score = 0;
-        for (unsigned i = 0; i < width; i++) {
-            unsigned val = 0;
-            for (unsigned k = 0; k < 4; k++)
-                if (p[8 + i] & (1u << k))
-                    val ^= v[k];
-            score += w->by_bits[i][val];
-        }
-        if (score > q->high) {
-            q->high = score;
-            q->winner = b;
-            memcpy(q->selected, v, sizeof v);
-            if (score >= q->bound)
-                break;
+    uint32_t lo[4][3], hi[4][3];
+    unsigned m = width;
+    for (unsigned k = 0; k < 4; k++) {
+        unsigned l = 0, h = 0;
+        for (unsigned j = 0; j < m; j++)
+            if (p[8+j] & (1u << k)) {
+                if (j < 4) l |= 1u << (8*j);
+                else h |= 1u << (8*(j-4));
+            }
+        for (unsigned r = 0; r < 3; r++) {
+            unsigned v = q->tops[p[k]][r];
+            lo[k][r] = l * v;
+            hi[k][r] = h * v;
         }
     }
+    float high = q->high;
+    for (unsigned l = 0; l < 3; l++)
+        for (unsigned k = 0; k < 3; k++) {
+            unsigned lk = lo[3][l] ^ lo[2][k], hk = hi[3][l] ^ hi[2][k];
+            float dl = q->loss[p[3]][l], dk = q->loss[p[2]][k];
+            for (unsigned j = 0; j < 3; j++) {
+                float dj = q->loss[p[1]][j];
+                unsigned lj = lk ^ lo[1][j], hj = hk ^ hi[1][j];
+                for (unsigned i = 0; i < 3; i++) {
+                    float limit = q->bound - q->loss[p[0]][i] - dj - dk - dl;
+                    if (limit + .0002f < high) break;
+                    unsigned x = lj ^ lo[0][i], y = hj ^ hi[0][i];
+                    float score = w->by_bits[0][x & 255] + w->by_bits[1][(x>>8)&255];
+                    score += w->by_bits[2][(x>>16)&255];
+                    score += w->by_bits[3][x>>24];
+                    score += w->by_bits[4][y&255];
+                    if (m > 5) score += w->by_bits[5][(y>>8)&255];
+                    if (m > 6) score += w->by_bits[6][y>>16];
+                    if (score > high) {
+                        high = q->high = score;
+                        q->winner = b;
+                        q->selected[0] = q->tops[p[0]][i];
+                        q->selected[1] = q->tops[p[1]][j];
+                        q->selected[2] = q->tops[p[2]][k];
+                        q->selected[3] = q->tops[p[3]][l];
+                        if (score >= q->bound) return;
+                    }
+                }
+            }
+        }
 }
 static void winner_step(workspace *w, const search_state *q)
 {
@@ -291,7 +334,7 @@ static void winner_step(workspace *w, const search_state *q)
     float high = q->high;
     unsigned winner = q->winner;
     const unsigned *selected = q->selected;
-    word item = {.cost = high};
+    word item = {.cost = w->joint ? w->raw_cost : high};
     for (unsigned i = 0; i < 4; i++) {
         unsigned v = 0;
         for (unsigned j = 0; j < 4; j++)
@@ -337,7 +380,7 @@ static __attribute__((noinline, optimize("O2"))) void merge(workspace *w, unsign
 }
 #define checksum lora_frame_crc
 /* Core 0 only. Absolute chip positions, two complex CS8 samples per chip.
- * Jobs retain metadata until all samples arrive. The first eight snapshot rows are
+ * Jobs retain metadata until all samples arrive. The first nine snapshot rows are
  * scratch for headers. The rest are shared by resident payloads. */
 
 static unsigned *archive, archive_stats[8], archive_off;
@@ -345,13 +388,17 @@ static lora_result *spool;
 static unsigned spool_n;
 enum { CAP = 8, OUTPUT_CAP = 64, NORMAL_HISTORY = 262144, MAX_BYTES = 256 };
 /* Reuse the snapshot pool for live history on the widest profile. The
- * last 8 KiB hold the header and ring-seam scratch even at SF8. */
-enum { ARENA_BYTES = NORMAL_HISTORY * 4 + POOL_BYTES, WIDE_HISTORY = (ARENA_BYTES - 8192) / 4 };
+ * last 9 KiB hold the header and ring-seam scratch even at SF8. */
+enum { ARENA_BYTES = NORMAL_HISTORY * 4 + POOL_BYTES, WIDE_HISTORY = (ARENA_BYTES - 9216) / 4 };
+/* Reserve one maximum-length payload for slow wide searches. The
+ * chronological first pass retains its direct read without a copy. */
+#define BODY_CHIPS(bits) (8u * ((2u * MAX_BYTES + 4u + (bits) - 1u) / (bits)) * (1u << (bits)))
+_Static_assert(WIDE_HISTORY - BODY_CHIPS(8) > NORMAL_HISTORY + SEARCH_BYTES / 4, "wide archive capacity");
 static unsigned history = NORMAL_HISTORY, write_pos;
 _Static_assert(WIDE_HISTORY % 64 == 0, "aligned archive writes");
 
 typedef struct {
-    unsigned at, rows, bytes;
+    unsigned at, rows, bytes; unsigned char residual_job;
     float freq, frac, quality;
     unsigned base, trial;
     float best_tail, best_ends;
@@ -376,10 +423,12 @@ typedef struct {
     job pending[CAP], active, done[32];
     uint8_t (*delivered)[MAX_BYTES];
     unsigned count, next, stage, row, pass, index, trial, basis, header, high_pass, chunk;
+    float header_bound, winning_bound;
     float high, pilot_score[PILOTS14];
     unsigned pilot, order[PILOTS14];
-    unsigned probe, fast;
-    float residual[8], bin;
+    unsigned probe, fast, header_left;
+    float residual[8], bin, energy_scale[8];
+    unsigned peak_bits[8];
     pair step, rotation;
     unsigned input_begin;
     float coherent[PILOTS14];
@@ -470,6 +519,17 @@ enum {
     CACHE_WRITE,
     FOLDED_PEAK
 };
+static unsigned sic_stats[12];
+static int coh_step(void);
+static int coh_stat(unsigned i, uint32_t *value);
+static void search_reset(void);
+static void search_gap(void);
+static int search_busy(void);
+static unsigned sic_offering, sic_wrapped;
+static int stream_idle(void);
+static void stream_reset(void);
+static void stream_submit(unsigned id);
+static void stream_failed(const job *a);
 void air14_init(void)
 {
     if (q)
@@ -586,7 +646,11 @@ void air14_reset(unsigned bits, unsigned hz)
     memset(metrics, 0, sizeof metrics);
     if (!q)
         return;
-    history = hz == NBLORA_BW_WIDE ? WIDE_HISTORY : NORMAL_HISTORY;
+    search_reset();
+    sic_wrapped = 0;
+    sic_offering = 0;
+    narrow_profile = hz == NBLORA_BW_NARROW;
+    history = hz == NBLORA_BW_WIDE ? WIDE_HISTORY - BODY_CHIPS(bits) : NORMAL_HISTORY;
     pool = (int8_t *)(archive + history);
     write_pos = 0;
     archive_stats[3] = history * 4;
@@ -640,35 +704,38 @@ static void put14(job j)
 int air14_ready(void) { return q && !archive_off; }
 int air14_busy(void)
 {
-    return air14_ready() && (q->count || q->stage || q->spare.rows);
+    return air14_ready() && (search_busy() || q->count || q->stage || q->spare.rows);
 }
 
 /* Independent synchronization hypotheses can already be queued before
  * the first one succeeds. Compare the actual decoded bytes at delivery.
  * An identical later transmission, or a different colliding packet, must pass. */
+
 static int delivered14(const job *a)
 {
     for (unsigned i = 0; i < 32; i++) {
         const job *d = &q->done[i];
         int32_t dt = (int32_t)((a->at + a->shift) - (d->at + d->shift));
-        if (d->rows && d->bytes == a->bytes && dt >= -8 && dt <= 8 &&
+        if (d->rows && d->bytes == a->bytes && (coherent_profile ? (dt >= -32 && dt <= 32) : (dt >= -8 && dt <= 8)) &&
             !memcmp(q->scratch, q->delivered[i], a->bytes))
             return 1;
     }
     return 0;
 }
+
 void air14_offer(unsigned at, float freq, float frac, float quality, unsigned frame_start, unsigned phase,
                  float snr)
 {
     if (!air14_ready())
         return;
+
     metrics[OFFER]++;
     expire14(archive_stats[4]);
     for (unsigned i = 0; i < 32; i++) {
         job *d = q->done + i;
         if (d->rows && (int32_t)(archive_stats[4] - d->at) > (int32_t)history)
             d->rows = 0;
-        if (d->rows && same(at, freq, d->at, d->freq)) {
+        if (!sic_offering && d->rows && same(at, freq, d->at, d->freq)) {
             metrics[JOIN]++;
             return;
         }
@@ -677,7 +744,7 @@ void air14_offer(unsigned at, float freq, float frac, float quality, unsigned fr
         metrics[JOIN]++;
         return;
     }
-    job j = {.at = at,
+    job j = {.at = at, .residual_job=sic_offering,
              .frame_start = frame_start,
              .phase = phase,
              .snr = snr,
@@ -753,7 +820,7 @@ static void butterflies(pair *a, const pair *tw, unsigned n, unsigned h, int inv
  * releases its interval without a free list or a heap operation. */
 static unsigned fit14(unsigned rows)
 {
-    unsigned start = 8;
+    unsigned start = 9;
     for (;;) {
         unsigned next = start;
         for (unsigned i = 0; i < q->count; i++) {
@@ -812,6 +879,13 @@ static unsigned pilot_row(unsigned i)
     return 8 + (q->active.rows - 9) * (2 * i + 1) / 16;
 }
 enum { MAX_PASSES = 9 };
+/* A chirp near the passband edge can lose one alias. Use the
+ * decoded header as a timing reference for the first payload word. */
+static int track_symbols(const job *a)
+{
+    return !coherent_profile && (narrow_profile ||
+           (history == NORMAL_HISTORY && fabsf(a->freq) > .2f * chips));
+}
 static void begin_data(void)
 {
     for (unsigned i = 0; i < PILOTS14; i++)
@@ -821,7 +895,8 @@ static void begin_data(void)
         /* The one-FFT pass reads blocks in chronological order. Only its
          * local demodulation basis follows phase within this frame. */
         retry14();
-        q->tail = q->row = 8;
+        q->tail = 8;
+        q->row = track_symbols(&q->active) ? 0 : 8;
         q->bin = 0;
         q->step = (pair){1, 0};
         return;
@@ -1078,6 +1153,20 @@ static unsigned ring_index(unsigned at)
     unsigned age = archive_stats[4] - at;
     return write_pos >= age ? write_pos - age : write_pos + history - age;
 }
+/* Same owner as append. The caller checks capture continuity and age.
+ * SF8 never subtracts decoded signals from the stored samples. */
+void air14_read_phase(unsigned at, unsigned phase, unsigned count, int8_t *dst)
+{
+    unsigned pos = ring_index(at);
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned word = archive[pos] >> (phase * 16u);
+        dst[2 * i] = (int8_t)word;
+        dst[2 * i + 1] = (int8_t)(word >> 8);
+        if (++pos == history)
+            pos = 0;
+    }
+}
+
 /* The streaming candidate can already belong to a later packet. Use
  * the 128 phase-zero samples before this job's last symbol instead. */
 unsigned air14_packet_power(void)
@@ -1107,6 +1196,69 @@ static void copy_row(int8_t *dst, unsigned at, unsigned count)
             pos = 0;
     }
 }
+/* The split S3 uses the same variable-size Q15 kernel as acquisition.
+ * The upper half of the floating FFT scratch holds the bit-reversed
+ * twiddles during a fast pass. Both vectors need 16-byte alignment. */
+#if defined(ESP_PLATFORM) || LORA_FFT_AES3
+#define AIR14_SIMD 1
+extern void lora_fft128_aes3(int16_t *, unsigned, const int16_t *);
+static inline int16_t *packed14(workspace *w)
+{
+    return (int16_t *)(((uintptr_t)w->packed + 15u) & ~(uintptr_t)15u);
+}
+#else
+#define AIR14_SIMD 0
+#endif
+static inline pair fast_bin14(workspace *w, unsigned k)
+{
+#if AIR14_SIMD
+    const int16_t *z = packed14(w) + 2 * rev[k];
+    return (pair){z[0], z[1]};
+#else
+    return w->a[k];
+#endif
+}
+/* For complete, non-tail blocks, a valid word formed entirely of
+ * individual maxima attains the upper bound of the soft search. The
+ * first basis would select exactly this word. Keep all spectra for
+ * inconsistent peaks, padding and the coupled CRC margin. */
+static int peak_word14(void)
+{
+    unsigned pos = prefix + ((q->row - 8) / width - 1) * sf;
+    if (pos + sf + 4 > 2 * q->active.bytes)
+        return 0;
+    const uint8_t *p = bases[0];
+    for (unsigned k = 0; k < 4; ++k)
+        q->list.selected[k] = q->peak_bits[p[k]];
+    for (unsigned i = 0; i < width; ++i) {
+        unsigned bits = 0;
+        for (unsigned k = 0; k < 4; ++k)
+            if (p[8 + i] & (1u << k))
+                bits ^= q->list.selected[k];
+        if (bits != q->peak_bits[i])
+            return 0;
+    }
+    q->list.high = q->list.bound;
+    q->list.winner = 0;
+    return 1;
+}
+/* At the band edge the up/down pair can be displaced by
+ * half a bin. Rank symmetric carrier projections with the two aliases
+ * in the same header search. Only the current job owns this basis. */
+static float header_carrier(float f, unsigned pass)
+{
+    if ((pass >= 3 && pass < 6) || pass >= 12)
+        f += f < 0 ? (int)chips : -(int)chips;
+    if (pass >= 6)
+        f += (pass / 3) & 1u ? .5f : -.5f;
+    return f;
+}
+static int direct_first_pass(const job *a)
+{
+    return a->bytes && (a->bytes >= 64 || (history > NORMAL_HISTORY && !coherent_profile) ||
+                        (narrow_profile && sf == 8)) && a->clear && !a->trial;
+}
+
 static int step14(void)
 {
     job *a = &q->active;
@@ -1135,9 +1287,12 @@ static int step14(void)
                 (int32_t)(now - j->at) < (int32_t)(chips * j->rows) + (j->bytes ? j->shift : (int)chips / 2))
                 continue;
             unsigned base = j->base;
-            if (j->bytes && !base && history == NORMAL_HISTORY) {
+            /* A slow wide search can span several ring revolutions.
+             * Pin it once before probing the tail and revisiting the head. */
+            int pin_search = history > NORMAL_HISTORY && !direct_first_pass(j);
+            if (j->bytes && !base && (history == NORMAL_HISTORY || pin_search)) {
                 base = fit14(j->rows - 8);
-                if (!base && (j->trial || now - j->at > history - chips))
+                if (!base && (pin_search || j->trial || now - j->at > history - chips))
                     continue;
             }
             /* First pass before retries, then least attempts, then oldest. */
@@ -1159,11 +1314,13 @@ static int step14(void)
         q->offset = a->shift;
         q->winning = 0;
         q->floor = 0;
-        q->fast = a->bytes >= 64 && a->clear && !a->trial;
+        q->fast = direct_first_pass(a);
         if (a->bytes)
             set_code(a->columns);
         q->row = a->bytes ? 8 : 0;
         q->stage = a->base ? ROTATE : COPY;
+        if (!a->bytes)
+            q->header_left = a->at >= chips / 2 && now - a->at <= history - chips / 2 ? chips / 2 : 0;
         if (a->trial)
             metrics[RESUMES]++;
         if (a->trial && !a->base)
@@ -1178,6 +1335,26 @@ static int step14(void)
         break;
     }
     case COPY: {
+        /* Copy all three overlapping header grids together. Re-reading
+         * the two half-symbol shifts after a full carrier search races
+         * the writer, even though the first projection was in time. */
+        if (!a->bytes) {
+            unsigned at = a->at - q->header_left + q->chunk;
+            unsigned left = 8 * chips + chips / 2 + q->header_left - q->chunk;
+            unsigned count = left < 64 ? left : 64;
+            if (now - at > history) {
+                metrics[EXPIRE]++;
+                q->stage = IDLE;
+                break;
+            }
+            copy_row(pool + 4 * q->chunk, at, count);
+            q->chunk += count;
+            if (left == count) {
+                q->chunk = q->index = 0;
+                q->stage = ROTATE;
+            }
+            break;
+        }
         unsigned at = a->at + chips * q->row;
         at += q->offset;
         if (now - at > history) {
@@ -1199,12 +1376,18 @@ static int step14(void)
     case ROTATE: {
         float f = a->freq;
         f += q->offset;
-        if (q->pass >= 3)
-            f += f < 0 ? (int)chips : -(int)chips;
+        f = header_carrier(f, q->pass);
         for (unsigned i = 0; i < 8; i++) {
             unsigned k = q->index++;
             w->rot[k] = rotate14(w, f * k);
             if (q->fast) {
+#if AIR14_SIMD
+                if (k < chips) {
+                    int16_t *tw = packed14(w) + 2 * N + rev[k];
+                    tw[0] = (int16_t)(32767.f * w->tw[k].r);
+                    tw[1] = (int16_t)(-32767.f * w->tw[k].i);
+                }
+#endif
                 float ref = .25f * k * ((float)k - N) - .5f * a->frac * k;
                 w->rot[k] = mul(w->rot[k], rotate14(w, ref));
             }
@@ -1224,7 +1407,7 @@ static int step14(void)
             break;
         }
         const int8_t *row;
-        if (a->bytes && !a->base) {
+        if (a->bytes && (!a->base || q->row < 8)) {
             unsigned at = a->at + chips * q->row + q->offset;
             if (now - at > history) {
                 direct_stats14[2]++;
@@ -1239,14 +1422,24 @@ static int step14(void)
                 copy_row(snapshot_at(0), at, chips);
                 row = snapshot_at(0);
             }
-        } else
+        } else if (!a->bytes)
+            row = pool + 4 * (q->header_left + q->offset + q->row * chips);
+        else
             row = snapshot_at(row14(q->row));
         unsigned begin = q->input_begin, end = begin + 128;
         if (q->fast) {
             pair u = begin ? q->rotation : (pair){1, 0};
             for (unsigned i = begin; i < end; i++) {
                 const int8_t *p = row + 2 * i;
-                w->a[rev[i]] = mul((pair){p[0], p[1]}, mul(w->rot[i], u));
+                pair v = mul((pair){p[0], p[1]}, mul(w->rot[i], u));
+#if AIR14_SIMD
+                /* 126 * sqrt(2) * 128 fits a signed 16-bit component. */
+                int16_t *z = packed14(w) + 2 * i;
+                z[0] = (int16_t)(128.f * v.r);
+                z[1] = (int16_t)(128.f * v.i);
+#else
+                w->a[rev[i]] = v;
+#endif
                 u = mul(u, q->step);
             }
             q->rotation = u;
@@ -1263,6 +1456,14 @@ static int step14(void)
         q->stage = FORWARD;
         break;
     case FORWARD:
+#if AIR14_SIMD
+        if (q->fast) {
+            int16_t *data = packed14(w);
+            lora_fft128_aes3(data, N, data + 2 * N);
+            q->stage = FOLDED_PEAK;
+            break;
+        }
+#endif
         butterflies(w->a, w->tw, N, q->index, 0);
         if ((q->index *= 2) == N) {
             q->chunk = 0;
@@ -1272,10 +1473,10 @@ static int step14(void)
     case FOLDED_PEAK: {
         /* A wrapped chirp divides energy between two bins exactly one
          * bandwidth apart. Retain all soft scores for the same FEC search. */
-        unsigned col = (q->row - 8) % width, top = 0;
+        unsigned col = q->row < 8 ? q->row : (q->row - 8) % width, top = 0;
         float *out = w->score[col], sum = 0;
         for (unsigned i = 0; i < chips; i++) {
-            pair x = w->a[i], y = w->a[i + chips];
+            pair x = fast_bin14(w, i), y = fast_bin14(w, i + chips);
             float e = x.r * x.r + x.i * x.i + y.r * y.r + y.i * y.i;
             out[i] = e;
             sum += e;
@@ -1283,14 +1484,51 @@ static int step14(void)
                 top = i;
         }
         float scale = chips / (sum + 1.e-9f);
-        for (unsigned i = 0; i < chips; i++)
-            out[i] = sqrtf(out[i] * scale);
-        pair x = w->a[top], y = w->a[top + chips];
+        if (!col) {
+            w->joint = 0;
+            q->list = (search_state){.high = -1};
+        }
+        q->energy_scale[col] = scale;
+        q->peak_bits[col] = rol(gray(top), col % sf);
+        q->list.bound += sqrtf(out[top] * scale);
+        pair x = fast_bin14(w, top), y = fast_bin14(w, top + chips);
         if (y.r * y.r + y.i * y.i > x.r * x.r + x.i * x.i)
             top += chips;
-        pair l = w->a[(top - 1) & (N - 1)], z = w->a[top], h = w->a[(top + 1) & (N - 1)];
+        pair l = fast_bin14(w, (top - 1) & (N - 1)), z = fast_bin14(w, top), h = fast_bin14(w, (top + 1) & (N - 1));
         pair d = {2 * z.r - l.r - h.r, 2 * z.i - l.i - h.i};
         float err = ((l.r - h.r) * d.r + (l.i - h.i) * d.i) / (d.r * d.r + d.i * d.i + 1.e-9f);
+        /* Recover the transmitted header tones. Unwrap the residual
+         * against this known grid before the first data block, where
+         * rounding to the wrong bin would corrupt the whole word. */
+        if (q->row < 8) {
+            unsigned index = 4 * (a->bytes - 1) + a->columns - 5;
+            unsigned x = headers[index][col];
+            if (prefix)
+                x += 32u * ((codes[3][a->first] >> (7 - col)) & 1u);
+            int delta = (int)((top - symbols[col][x] + chips / 2) & (chips - 1)) - (int)chips / 2;
+            err = abs(delta) <= 1 ? err + delta : 0.f;
+        }
+        /* An SF8 symbol at 62.5 kHz lasts 4.096 ms. A block can span
+         * a substantial fraction of a bin of drift. Track the basis
+         * at symbol cadence using the known header grid for acquisition.
+         * The basis is reset in begin_data for each packet. */
+        if (track_symbols(a)) {
+            float limit = q->row < 8 ? 1.0f : .35f;
+            float innovation = fminf(limit, fmaxf(-limit, err));
+            if (q->row == 0)
+                q->residual[0] = 0;
+            q->residual[0] = fminf(.15f, fmaxf(-.15f, .93f * q->residual[0] + .16f * innovation));
+            q->bin += .72f * innovation + q->residual[0];
+            q->step = rotate14(w, q->bin);
+            ++q->row;
+            q->stage = INPUT;
+            if (q->row > 8 && col + 1 == width) {
+                q->stage = peak_word14() ? MERGE : COLUMN;
+                q->index = 0;
+                q->list.bound = 0;
+            }
+            break;
+        }
         /* Median of three-bin interpolants rejects isolated weak symbols.
          * This state is local to one pass. It never reaches RX/TX settings. */
         unsigned j = col;
@@ -1305,9 +1543,9 @@ static int step14(void)
             float shift = .5f * (q->residual[width / 2] + q->residual[(width - 1) / 2]);
             q->bin += fminf(.45f, fmaxf(-.45f, shift));
             q->step = rotate14(w, q->bin);
-            q->stage = COLUMN;
+            q->stage = peak_word14() ? MERGE : COLUMN;
             q->index = 0;
-            q->list = (search_state){.high = -1};
+            q->list.bound = 0;
         }
         break;
     }
@@ -1379,10 +1617,41 @@ static int step14(void)
         float scale = sqrtf((float)chips / (sum + 1.e-9f));
         for (unsigned i = 0; i < chips; i++)
             out[i] *= scale;
+        if (!a->bytes) {
+            float best = 0;
+            for (unsigned i = 0; i < chips; ++i)
+                if (out[i] > best)
+                    best = out[i];
+            q->header_bound = (q->row ? q->header_bound : 0) + best;
+            /* Each of the 1020 headers addresses one of 32 entries per
+             * column. Cache the two scores and their exact upper bound
+             * while this row is hot. The FEC scratch is idle here. */
+            float *table = w->by_bits[q->row];
+            for (unsigned i = 0; i < 32; i++) {
+                float x = out[symbols[q->row][i]];
+                float y = prefix ? out[symbols[q->row][i + 32]] : x;
+                table[i] = x;
+                table[i + 32] = y;
+                table[i + 64] = x > y ? x : y;
+            }
+        }
         q->index = 0;
         if (q->pilot) {
             rank_step(out);
             break;
+        }
+        w->joint = a->phase == 4 && a->bytes && width == 8 && !q->pilot;
+        if (w->joint) {
+            /* SF7 leaves half of each 256-float score row free. Save complex
+             * correlation there, indexed in the FEC column coordinates. */
+            unsigned h = (q->row - 8) % 8;
+            pair rot = rotate14(w, a->freq * q->row * N);
+            for (unsigned i = 0; i < 128; i++) {
+                unsigned k = rol(gray(i), h % 7);
+                pair v = mul(q->temp[(-i) & 127], mul(rot, w->tw[(128 * i - i * i) & 255]));
+                w->score[h][128 + k] = v.r * scale;
+                w->by_bits[h][128 + k] = v.i * scale;
+            }
         }
         if (burst14(out))
             break;
@@ -1398,23 +1667,26 @@ static int step14(void)
         break;
     }
     case HEADER:
-        for (unsigned n = 0; n < (prefix ? 6 : 24) && q->index < 1020; n++) {
+        for (unsigned n = 0, scored = 0; n < 24 && scored < 6 && q->index < 1020; n++) {
             unsigned i = q->index++;
             float cost = 0;
             unsigned first = 0;
+            const uint8_t *header = headers[i];
+            float upper = 0;
+            for (unsigned j = 0; j < 8; j++)
+                upper += w->by_bits[j][header[j] + 64];
+            if (upper <= q->high || (q->offset && upper < q->floor))
+                continue;
             if (!prefix) {
-                for (unsigned j = 0; j < 8; j++)
-                    cost += w->score[j][symbols[j][headers[i][j]]];
+                cost = upper;
             } else {
-                float v[8][2], upper = 0;
+                scored++;
+                float v[8][2];
                 for (unsigned j = 0; j < 8; j++) {
-                    unsigned x = headers[i][j];
-                    v[j][0] = w->score[j][symbols[j][x]];
-                    v[j][1] = w->score[j][symbols[j][x + 32]];
-                    upper += fmaxf(v[j][0], v[j][1]);
+                    unsigned x = header[j];
+                    v[j][0] = w->by_bits[j][x];
+                    v[j][1] = w->by_bits[j][x + 32];
                 }
-                if (upper <= q->high)
-                    continue;
                 for (unsigned k = 0; k < 16; k++) {
                     float sum = 0;
                     for (unsigned j = 0; j < 8; j++)
@@ -1431,6 +1703,7 @@ static int step14(void)
                 q->high = cost;
                 q->header = i;
                 a->first = first;
+                q->winning_bound = q->header_bound;
                 q->high_pass = q->pass;
                 q->winning = q->offset;
             }
@@ -1440,8 +1713,10 @@ static int step14(void)
         q->index = q->row = 0;
         /* For an exceptionally clear header, skip the remaining projections.
          * Scale the bound with the RMS-normalized matched-filter peak. */
-        if (++q->pass < 6 && q->high < 6.f * sqrtf((float)chips)) {
-            q->stage = q->pass == 3 ? ROTATE : INPUT;
+        if (++q->pass < (a->phase == 4 ? 3u : track_symbols(a) ? 18u : 6u) &&
+            ((track_symbols(a) && q->pass < 3) ||
+             q->high < (coherent_profile ? 25.f : 6.f * sqrtf((float)chips)))) {
+            q->stage = q->pass % 3 == 0 ? ROTATE : INPUT;
             break;
         }
         {
@@ -1451,13 +1726,13 @@ static int step14(void)
                 q->floor = fmaxf(14.f, q->high + 1.f);
                 sfd_stats14[0]++;
             }
-            if (q->high < 40.f && q->offset != (int)chips / 2) {
+            if (a->phase != 4 && q->high < (coherent_profile ? 25.f : 40.f) && q->offset != (int)chips / 2) {
                 int next = chips / 2;
-                if (!q->offset && a->at >= chips / 2 && now - a->at <= history - chips / 2)
+                if (!q->offset && q->header_left)
                     next = -(int)chips / 2;
                 q->offset = next;
                 q->chunk = q->pass = 0;
-                q->stage = COPY;
+                q->stage = ROTATE;
                 sfd_stats14[1]++;
                 break;
             }
@@ -1470,15 +1745,24 @@ static int step14(void)
         metrics[LAST_SCORE] = q->high * 100;
         metrics[LAST_PASS] = q->high_pass;
         q->stage = IDLE;
-        if (q->high < 14) {
+        /* Strong payload symbols sometimes look like a short preamble.
+         * Two isolated high bins can exceed the absolute header floor.
+         * Compare the legal word with the unconstrained peaks of the
+         * same timing grid before it can occupy a payload slot. */
+        if (q->high < 14 || (a->phase != 4 && q->high < .55f * q->winning_bound)) {
             metrics[INVALID]++;
             break;
         }
         if (a->shift)
             sfd_stats14[a->shift < 0 ? 2 : 3]++;
         if (q->high_pass >= 3)
-            a->freq += a->freq + a->shift < 0 ? (int)chips : -(int)chips;
-        a->clear = q->high > 5.6f * sqrtf((float)chips);
+            a->freq = header_carrier(a->freq + a->shift, q->high_pass) - a->shift;
+        /* At the band edge a clear but displaced peak can
+         * shift the first data block by a bin. Use the best of all
+         * three header timing projections as this frame's origin. */
+        if (track_symbols(a))
+            a->frac += .45f * ((int)(q->high_pass % 3) - 1);
+        a->clear = q->high > ((coherent_profile || narrow_profile || history > NORMAL_HISTORY || track_symbols(a)) ? 3.f : 5.6f) * sqrtf((float)chips);
         a->bytes = q->header / 4 + 1;
         a->columns = 5 + q->header % 4;
         a->rows = 8 + a->columns * ((2 * a->bytes + 4 - prefix + sf - 1) / sf);
@@ -1486,6 +1770,11 @@ static int step14(void)
         metrics[ACCEPT]++;
         break;
     case COLUMN: {
+        if (q->fast) {
+            float *out = w->score[q->index], scale = q->energy_scale[q->index];
+            for (unsigned i = 0; i < chips; ++i)
+                out[i] = sqrtf(out[i] * scale);
+        }
         unsigned rem = 2 * a->bytes + 4 - prefix - ((q->row - 8) / width - 1) * sf;
         column(w, &q->list, rem < sf ? rem : sf, q->index);
         if (++q->index == width) {
@@ -1578,6 +1867,10 @@ static int step14(void)
             unsigned slot = q->next++ % 32;
             q->done[slot] = *a;
             memcpy(q->delivered[slot], q->scratch, a->bytes);
+            if (a->residual_job)
+                sic_stats[5]++;
+            else
+                stream_submit(q->next - 1);
 
             if (a->bytes <= 255)
                 air14_publish(q->scratch, a->bytes, a->frame_start + a->shift, a->phase, a->snr,
@@ -1588,7 +1881,7 @@ static int step14(void)
             a->trial = 0;
             q->trial = 0;
             put14(*a);
-        } else if (++q->trial < MAX_PASSES) {
+        } else if (a->phase != 4 && ++q->trial < MAX_PASSES) {
             /* Always return to the scheduler. The pinned snapshot survives
              * rollover and the timing pilot does not need to run twice. */
             if (q->trial == 1 && a->base && a->bytes >= 128 && !q->early && q->lowest < width * 2.60f &&
@@ -1615,8 +1908,10 @@ static int step14(void)
             q->spare.trial = 8;
             q->spare.order[8] = a->fallback - 1;
             ++metrics[YIELDS];
-        } else
+        } else {
+            stream_failed(a);
             metrics[FAIL]++;
+        }
         break;
     }
     return 1;
@@ -1625,8 +1920,9 @@ int air14_idle(void)
 {
     if (!air14_ready())
         return 0;
+    if (coh_step()) return 1;
     if (!q->count && !q->stage && !q->spare.rows)
-        return 0;
+        return stream_idle();
     uint32_t t = NOW();
     unsigned stage = q->stage;
     int timing_header = stage != IDLE && !q->active.bytes;
@@ -1643,12 +1939,13 @@ int air14_idle(void)
         metrics[LONGEST] = dt;
         metrics[WORST_STAGE] = stage;
     }
-    return work;
+    return work ? work : stream_idle();
 }
 void air14_finish(void)
 {
     if (!q)
         return;
+    sic_stats[9]=sic_stats[5]; sic_stats[10]=sic_stats[2];
     metrics[AT_STOP] = q->count + !!q->stage;
     metrics[AT_STOP] += !!q->spare.rows;
     metrics[LIVE_OK] = metrics[OUT_COUNT];
@@ -1670,12 +1967,14 @@ void air14_finish(void)
             metrics[TRUNCATED]++;
     }
     metrics[BUDGET] = metrics[PARTIAL] - metrics[TRUNCATED];
+    search_gap();
     q->count = q->stage = 0;
 }
 void air14_gap(void)
 {
     if (!q)
         return;
+    search_gap();
     metrics[GAPS] += q->count + !!q->stage;
     metrics[GAPS] += !!q->spare.rows;
     q->spare.rows = 0;
@@ -1684,6 +1983,12 @@ void air14_gap(void)
 
 int air14_stat(unsigned i, uint32_t *value)
 {
+
+    if (i >= 900 && i < 912) {
+        *value = sic_stats[i - 900];
+        return 1;
+    }
+    if (coh_stat(i,value)) return 1;
     if (i >= 300 && i < 308)
         *value = archive_stats[i - 300];
     else if (i >= 410 && i < 446)
@@ -1725,14 +2030,22 @@ void air14_append(const uint8_t *x, const uint8_t *y)
 {
     unsigned t = NOW();
     unsigned *out = archive + write_pos;
-    for (unsigned i = 0; i < 64; i++)
-        out[i] = x[2 * i] | x[2 * i + 1] << 8 | y[2 * i] << 16 | (unsigned)y[2 * i + 1] << 24;
+    for (unsigned i = 0; i < 64; i += 2) {
+        uint32_t lo, hi;
+        __builtin_memcpy(&lo, x + 2 * i, 4);
+        __builtin_memcpy(&hi, y + 2 * i, 4);
+        out[i] = (lo & 65535u) | (hi << 16);
+        out[i + 1] = (lo >> 16) | (hi & 0xffff0000u);
+    }
     write_pos += 64;
     if (write_pos == history)
         write_pos = 0;
     archive_stats[4] += 64;
+    if (archive_stats[4] >= history)
+        sic_wrapped = 1;
     unsigned dt = NOW() - t;
     archive_stats[5] += dt;
     if (dt > archive_stats[6])
         archive_stats[6] = dt;
 }
+#include "coherent.inc"

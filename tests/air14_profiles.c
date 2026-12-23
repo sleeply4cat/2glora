@@ -2,6 +2,12 @@
 #include <stdio.h>
 #include "lora_enc.h"
 #include "air14.c"
+/* This unit test supplies decoded symbols directly and never starts acquisition. */
+void air14_residual_fft(const unsigned *src, int8_t *sample, int16_t *fft, int16_t *bins)
+{
+    (void)src; (void)sample; (void)fft; (void)bins;
+    abort();
+}
 static uint8_t sent[256];
 static unsigned received, length;
 void air14_publish(const uint8_t *data, unsigned n, unsigned start, unsigned phase, float snr, float bins,
@@ -58,6 +64,79 @@ static void check_boundary(unsigned cr)
     assert(metrics[SUCCESS] == 1 && !memcmp(q->scratch, sent, 256));
     assert(!air14_count());
 }
+/* Simple enumeration is the oracle for the packed 4/5 to 4/7 search.
+ * Compare after every basis, including exact ties and padded last blocks. */
+static void reference_step(workspace *w, search_state *q, unsigned b)
+{
+    const uint8_t *p = bases[b];
+    for (unsigned id = 0; id < 81; id++) {
+        unsigned x = id, v[4];
+        float limit = q->bound;
+        for (unsigned i = 0; i < 4; i++) {
+            v[i] = q->tops[p[i]][x % 3];
+            limit -= q->loss[p[i]][x % 3];
+            x /= 3;
+        }
+        if (limit + .0002f < q->high)
+            continue;
+        float score = 0;
+        for (unsigned i = 0; i < width; i++) {
+            unsigned val = 0;
+            for (unsigned k = 0; k < 4; k++)
+                if (p[8 + i] & (1u << k))
+                    val ^= v[k];
+            score += w->by_bits[i][val];
+        }
+        if (score > q->high) {
+            q->high = score;
+            q->winner = b;
+            memcpy(q->selected, v, sizeof v);
+            if (score >= q->bound)
+                break;
+        }
+    }
+}
+
+static uint32_t seed = 20071987;
+static unsigned random_word(void) {
+    seed ^= seed << 13;
+    seed ^= seed >> 17;
+    seed ^= seed << 5;
+    return seed;
+}
+static void check_short_codes(void)
+{
+    unsigned tests = 0, blocks = 0;
+    for (sf = 6; sf <= 8; sf++) {
+        chips = 1u << sf;
+        for (unsigned m = 5; m <= 7; m++) {
+            set_code(m);
+            for (unsigned n = 0; n < 4000; n++) {
+                unsigned used = 1 + n % sf;
+                search_state a = {.high = -1};
+                for (unsigned j = 0; j < m; j++) {
+                    for (unsigned i = 0; i < chips; i++) {
+                        unsigned x = random_word();
+                        q->w.score[j][i] = n%4 == 0 ? (float)(x%4) :
+                            n%4 == 1 ? 1.f + (x%50)*1.e-7f : (x%1000001)*.00001f;
+                    }
+                    column(&q->w, &a, used, j);
+                }
+                search_state b = a;
+                for (unsigned k = 0; k < nbases; k++) {
+                    short_step(&q->w, &a, k);
+                    reference_step(&q->w, &b, k);
+                    assert(a.high == b.high && a.winner == b.winner &&
+                           memcmp(a.selected,b.selected,sizeof a.selected)==0);
+                    tests++;
+                }
+                blocks++;
+            }
+        }
+    }
+    printf("%u blocks, %u basis comparisons OK\n",blocks,tests);
+}
+
 int main(void)
 {
     air14_init();
@@ -108,6 +187,24 @@ int main(void)
                     copy.at += rows * chips;
                     assert(!delivered14(&copy));
                     total++;
+                    if (bands[band] == 203125 && length == 255) {
+                        /* The soft search visits the tail before the head. Overwrite
+                         * the whole IQ ring between the copy and the first pilot. */
+                        air14_reset(bits, bands[band]);
+                        received = 0;
+                        archive_stats[4] = at + rows * chips;
+                        write_pos = archive_stats[4] % history;
+                        copy.at = at;
+                        copy.base = copy.clear = copy.trial = 0;
+                        put14(copy);
+                        assert(air14_idle() && q->stage == COPY && q->active.base);
+                        while (q->stage == COPY)
+                            assert(air14_idle());
+                        memset(archive, 0, history * sizeof *archive);
+                        archive_stats[4] += history;
+                        while (air14_idle()) {}
+                        assert(received == 1 && !metrics[EXPIRE] && !direct_stats14[2]);
+                    }
                     if (length == 17) {
                         air14_reset(bits, bands[band]);
                         received = 0;
@@ -126,5 +223,24 @@ int main(void)
                 air14_reset(bits, bands[band]);
                 check_boundary(cr);
             }
+    /* A blank header forces both half-symbol projections. Overwrite the
+     * archive after the shared copy. The result must be an invalid header,
+     * never an expired projection or a read from the new capture. */
+    for (unsigned bits = 6; bits <= 8; ++bits) {
+        air14_reset(bits, 203125);
+        memset(archive, 0, history * sizeof *archive);
+        unsigned at = history - 39;
+        archive_stats[4] = at + 9 * chips;
+        write_pos = archive_stats[4] % history;
+        air14_offer(at, 0, 0, 10, 0, 0, 10);
+        assert(air14_idle() && q->stage == COPY);
+        while (q->stage == COPY)
+            assert(air14_idle());
+        memset(archive, 0x55, history * sizeof *archive);
+        archive_stats[4] += history;
+        while (air14_idle()) {}
+        assert(sfd_stats14[1] == 2 && metrics[INVALID] == 1 && !metrics[EXPIRE]);
+    }
+    check_short_codes();
     printf("%u packets OK, workspace %zu\n", total, sizeof *q);
 }

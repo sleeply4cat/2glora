@@ -233,7 +233,7 @@ extern void lora_fft128_aes3(int16_t *data, unsigned size, const int16_t *tw);
 #else
 /* The AES3 butterfly truncates both products before addition. The SIMD
  * kernel adds one LSB to the sum to undo the resulting downward bias. */
-static void lora_fft128_aes3(int16_t *data, unsigned size, const int16_t *tw)
+void lora_fft128_aes3(int16_t *data, unsigned size, const int16_t *tw)
 {
     for (unsigned half = size / 2; half; half >>= 1) {
         for (unsigned start = 0, block = 0; start < size; start += 2 * half, ++block) {

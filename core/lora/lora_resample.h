@@ -10,6 +10,7 @@ struct lora_resampler {
     int16_t q[2u * LORA_RESAMPLE_TAPS] __attribute__((aligned(16)));
     unsigned index, phase;
     uint32_t clock_phase;
+    unsigned channel_filter;
 };
 
 /* Kaiser-windowed sinc (beta 5), cutoff 0.185/0.304 of the input rate.
@@ -25,6 +26,24 @@ static const int16_t lora_taps_half[1][LORA_RESAMPLE_TAPS] __attribute__((aligne
 #define LORA_WIDE_UP 39u
 #define LORA_WIDE_DOWN 32u
 #define LORA_WIDE_EXTRA 8u /* at most eight extra outputs per 32 input pairs */
+/* SF7 standard acquisition at 203125 Hz. Combine the channel low-pass
+ * and fractional delay at the input rate. Kaiser beta 5, Q14 unity DC,
+ * cutoff 0.22 * 39/32 cycles/input, centre 7.5 - phase/13 samples. */
+static const int16_t lora_taps_channel[13][LORA_RESAMPLE_TAPS] __attribute__((aligned(16))) = {
+    {2, -96, 37, 463, -337, -1419, 1833, 7708, 7710, 1833, -1419, -337, 463, 37, -96, 2},
+    {-2, -96, 68, 450, -451, -1349, 2270, 7986, 7398, 1410, -1463, -222, 468, 7, -95, 5},
+    {-5, -94, 99, 430, -563, -1251, 2718, 8224, 7053, 1004, -1481, -109, 466, -23, -92, 8},
+    {-8, -91, 129, 401, -671, -1125, 3174, 8425, 6679, 618, -1475, 2, 455, -52, -88, 11},
+    {-12, -86, 157, 364, -773, -971, 3635, 8585, 6278, 254, -1446, 108, 438, -79, -82, 14},
+    {-15, -79, 184, 320, -868, -788, 4097, 8698, 5855, -85, -1395, 209, 415, -104, -76, 16},
+    {-18, -71, 209, 269, -953, -577, 4556, 8770, 5411, -398, -1325, 303, 385, -127, -68, 18},
+    {-21, -62, 232, 210, -1027, -338, 5009, 8797, 4951, -682, -1237, 389, 350, -148, -59, 20},
+    {-23, -51, 251, 146, -1088, -73, 5452, 8778, 4479, -937, -1133, 467, 310, -166, -49, 21},
+    {-26, -39, 267, 76, -1135, 219, 5883, 8717, 3998, -1162, -1016, 534, 266, -181, -39, 22},
+    {-27, -26, 279, 1, -1165, 536, 6296, 8605, 3513, -1354, -887, 591, 219, -192, -28, 23},
+    {-29, -11, 287, -78, -1177, 875, 6689, 8452, 3026, -1515, -748, 638, 169, -201, -17, 24},
+    {-30, 3, 290, -159, -1169, 1237, 7058, 8257, 2542, -1644, -603, 673, 117, -206, -5, 23},
+};
 static const int16_t lora_taps_wide[13][LORA_RESAMPLE_TAPS] __attribute__((aligned(16))) = {
     {25, -95, 187, -216, 11, 689, -2473, 10065, 10063, -2473, 689, 11, -216, 187, -95, 25},
     {23, -98, 216, -305, 199, 385, -2120, 11081, 8950, -2692, 946, -169, -121, 152, -88, 25},
@@ -135,6 +154,10 @@ static inline __attribute__((always_inline)) unsigned lora_resample_block(
     const unsigned up = wide ? LORA_WIDE_UP : 1u;
     const unsigned down = wide ? LORA_WIDE_DOWN : 2u;
     const int16_t (*table)[LORA_RESAMPLE_TAPS] = wide ? lora_taps_wide : lora_taps_half;
+#if LORA_WIDE_INPUT_DIV3
+    if (wide && r->channel_filter)
+        table = lora_taps_channel;
+#endif
     const unsigned input_step = clock_step ? LORA_RESAMPLE_CLOCK_ONE : up;
     const unsigned output_step = clock_step ? clock_step : down;
     uint32_t phase = clock_step ? r->clock_phase : r->phase;

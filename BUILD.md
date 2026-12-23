@@ -24,7 +24,9 @@ Images are written under the corresponding project's `.pio/build/<environment>/`
 
 ## Checks and packaging
 
-After bootstrap, run `tests/check.sh` with a host C/C++ compiler to verify airtime, apply the patches for the supported boards and run the upstream KISS tests before and after patching. To package all nine board and role combinations after building them, use the same script as CI.
+After bootstrap, run `tests/check.sh` with a host C/C++ compiler to verify airtime, apply the patches for the supported boards and run the upstream KISS tests before and after patching. For the ESP32-S3 receiver, run the [AIR14 regression and length sweeps](core/esp32s3/AIR14.md#release-matrix) with GCC and Python 3. The [receiver measurements](core/esp32s3/RESULTS.md) separate host decoding tests from radio and processor measurements.
+
+To package all nine board and role combinations after building them, use the same script as CI.
 
 ```sh
 .venv/bin/python -m pip install esptool==5.7.0
