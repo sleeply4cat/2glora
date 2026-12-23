@@ -869,9 +869,9 @@ static unsigned raw_play(unsigned power, unsigned early_us, uint32_t *value)
     uint32_t period = RAW_BLOCK * RAW_CYCLES_PER_SAMPLE - 240u * early_us;
     uint32_t boundary = start + period;
 #ifdef ESPDR_RX_HEAP
-    /* Leave room for a pending SDK interrupt before the DAC handoff.
-     * A missed switch aborts the rest of a long raw frame. */
-    const unsigned guard = 20u * 240u;
+    /* Reserve the last 64 us of the 403.2 us block for the DAC handoff.
+     * With USB active a 20 us guard still allowed late bank switches. */
+    const unsigned guard = 64u * 240u;
 #else
     const unsigned guard = 720u;
 #endif
@@ -881,7 +881,7 @@ static unsigned raw_play(unsigned power, unsigned early_us, uint32_t *value)
         last_n = length - at < RAW_BLOCK ? length - at : RAW_BLOCK;
         raw_render_split(at, last_n, banks[bank], &render_stat);
         /* Let ordinary interrupts run while rendering and during most of
-         * the wait. Protect only the final few microseconds of the switch. */
+         * the wait. Mask them only for the handoff window. */
         while ((int32_t)(cpu_cycles() - (boundary - guard)) < 0)
             ;
         ps = phy_enter_critical();
