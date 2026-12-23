@@ -190,7 +190,13 @@ def run(dut, peer, role, lengths):
                     if role == "repeater":
                         data, expected = routed(public, n)
                         send(peer, data)
-                        assert receive(peer) == expected
+                        reply = receive(peer)
+                        # A periodic zero-hop advert can arrive while waiting
+                        # for a delayed forward. Match its type and public key.
+                        if reply.startswith(b"\x12\0" + public) and len(reply) >= 102:
+                            print("Periodic self-advert", len(reply))
+                            reply = receive(peer)
+                        assert reply == expected
                     elif role == "companion":
                         assert 6 <= n <= 173
                         companion_exchange(dut, peer, packet)
