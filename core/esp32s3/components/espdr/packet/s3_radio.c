@@ -74,8 +74,9 @@ bool glora_configure(const glora_config *profile, int32_t offset)
 {
     if (!profile || !glora_valid_frequency(profile->hz) ||
         !glora_valid_modulation(profile->bandwidth, profile->sf, profile->cr)) return false;
-    const int64_t hz = (int64_t)fc_corrected(profile->hz) + offset;
-    if (hz < TX_MIN_HZ || hz > TX_MAX_HZ) return false;
+    const int64_t nominal = (int64_t)profile->hz + offset;
+    if (nominal < TX_MIN_HZ || nominal > TX_MAX_HZ) return false;
+    const uint32_t hz = fc_corrected((uint32_t)nominal);
     uint32_t effective;
     const bool ok = radio_set(ESP_SET_LO, hz, &effective) == CTL_OK &&
            radio_set(ESP_SET_RATE, ESP_RATE_16M, &effective) == CTL_OK &&
@@ -152,7 +153,7 @@ unsigned glora_send(const glora_config *config, const uint8_t *data, unsigned le
 {
     if (!config || !glora_valid_frequency(config->hz)) return CTL_BAD_ARGUMENT;
     const struct iq_profile phy = {config->sf, config->bandwidth, config->cr};
-    return espdr_send_iq(&phy, fc_corrected(config->hz), config->power, data, length, stats);
+    return espdr_send_iq(&phy, config->hz, config->power, data, length, stats);
 }
 
 bool glora_sleep(void) { radio_bench_sleep(); return true; }

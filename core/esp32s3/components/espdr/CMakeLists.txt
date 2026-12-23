@@ -16,8 +16,8 @@ endif()
 
 idf_component_register(
     SRCS ${ESPDR_SOURCES} ${packet_sources} port/sdk_platform.c port/capture_run_mask.c port/core1_entry.S
-         port/rfsdk_diag.c port/rfsdk_agc.c
-    PRIV_REQUIRES rf_config espdr_libc lora_modem esp_phy esp_timer esp_driver_gptimer heap)
+         port/rfsdk_diag.c port/rfsdk_agc.c air14/air14_s3.S
+    PRIV_REQUIRES esp_mm rf_config espdr_libc lora_modem esp_phy esp_timer esp_driver_gptimer heap)
 
 # What firmware/Makefile gives every application source: -O3; dsp.o stays there, radio.o,
 # boot.o, capture.o and stream.o get -Os appended (it comes last, so it wins).
@@ -40,3 +40,5 @@ target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=capture_run")
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=radio_set")
 
 set_source_files_properties(air14/air14.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-math-errno")
+
+target_compile_definitions(${COMPONENT_LIB} PRIVATE AIR14_S3_ASM=1)

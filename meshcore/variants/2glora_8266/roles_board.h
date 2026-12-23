@@ -235,8 +235,10 @@ void setup() {
   Serial.setDebugOutput(false);
   glora_init(acceptPacket, nullptr);
   delay(100);
+#if !MC_COMPANION
   Serial.printf("MC heap=%u block=%u IQ=%u node=%u\n", ESP.getFreeHeap(), ESP.getMaxFreeBlockSize(),
                 RX_RING_SIZE + sizeof(Banks), sizeof(MyMesh));
+#endif
   buf = (uint32_t *)malloc(RX_RING_SIZE + sizeof(Banks));
   if (!buf || !mountStorage() || ESP.getFreeHeap() < 3500) {
     Serial.println("Error: insufficient RAM or cannot mount LittleFS");
@@ -251,7 +253,9 @@ void setup() {
   }
   wifiUp = glora_configure(&settings, 0);
   if (wifiUp) serviceNode();
+#if !MC_COMPANION
   Serial.printf("MC ready=%d heap=%u\n", ready, ESP.getFreeHeap());
+#endif
 }
 
 void loop() {

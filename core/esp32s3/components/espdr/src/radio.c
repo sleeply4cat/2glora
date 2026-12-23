@@ -13,6 +13,9 @@
  * restores after every run.
  */
 #include "radio.h"
+#ifdef GLORA_FREQCAL
+#include "freqcal.h"
+#endif
 #include "lo_plan.h"
 #include "lora_txstep.h"
 #ifdef ESPDR_RX_HEAP
@@ -685,7 +688,15 @@ unsigned radio_tx_begin(uint32_t *word)
 {
     struct esp32s3_lo_plan plan;
     tx.prepared = false;
-    if (!tx_lo_valid(tx.lo_hz) || !esp32s3_plan_lo(tx.lo_hz, ESP32S3_LO_NORMAL, &plan))
+    /* The user limits apply to the on-air centre. Only the PLL uses the
+     * oscillator correction, which can cross either nominal endpoint. */
+    if (!tx_lo_valid(tx.lo_hz))
+        return CTL_BAD_ARGUMENT;
+    uint32_t hz = tx.lo_hz;
+#ifdef GLORA_FREQCAL
+    hz = fc_corrected(hz);
+#endif
+    if (!esp32s3_plan_lo(hz, ESP32S3_LO_NORMAL, &plan))
         return CTL_BAD_ARGUMENT;
     *word = plan.sdm_word;
     /* The update path writes the whole PLL word (lora_tx_upd_step), so the
@@ -694,11 +705,11 @@ unsigned radio_tx_begin(uint32_t *word)
      * and LoRa chirps of 125 kHz bandwidth would not fit. */
     if (receiver.status != ESP_RADIO_OK)
         return CTL_NOT_READY;
-    bool ok = release_receiver() && tune_pll(tx.lo_hz);
+    bool ok = release_receiver() && tune_pll(hz);
     if (ok) {
         {
             txcal_debuge_mode(); /* the PHY's own transmit test mode; it may move the PLL, so tune again */
-            ok = tune_pll(tx.lo_hz);
+            ok = tune_pll(hz);
         }
     }
     if (!ok) {

@@ -133,8 +133,9 @@ static bool valid(const glora_config *cfg)
 bool glora_configure(const glora_config *cfg, int32_t offset)
 {
     if (!valid(cfg)) return false;
-    int64_t hz = (int64_t)fc_corrected(cfg->hz) + offset;
-    if (hz < GLORA_MIN_HZ || hz > GLORA_MAX_HZ) return false;
+    int64_t nominal = (int64_t)cfg->hz + offset;
+    if (nominal < GLORA_MIN_HZ || nominal > GLORA_MAX_HZ) return false;
+    const uint32_t hz = fc_corrected((uint32_t)nominal);
     gain = 46;
     c3_reset_rx();
     profile = *cfg;
@@ -253,7 +254,6 @@ unsigned glora_send(const glora_config *cfg, const uint8_t *data, unsigned len, 
     w->n = 1u << cfg->sf;
     unsigned bw = cfg->bandwidth;
     uint32_t centre = fc_corrected(cfg->hz);
-    if (centre < GLORA_MIN_HZ || centre > GLORA_MAX_HZ) return GLORA_INVALID;
     uint32_t word = ((uint64_t)centre * 65536 + 15000000) / 30000000 - 32 * 65536;
     lora_tx_upd_init(&w->pll, word, 0, bw);
     uint64_t period = ((uint64_t)160000000 << 16) / bw;

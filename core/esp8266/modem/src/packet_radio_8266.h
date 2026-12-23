@@ -53,7 +53,6 @@ bool glora_configure(const glora_config *config, int32_t offset) {
   if (config->power < -30 || config->power > 12) return false;
   static uint32_t tuned;
   uint32_t centre = fc_corrected(config->hz);
-  if (centre < GLORA_MIN_HZ || centre > GLORA_MAX_HZ) return false;
   if (!wifiUp || centre != tuned || config->bandwidth != packetBandwidth) {
     // Set the analogue channel near the requested centre, then tune the PLL
     // directly. libphy's signed offset is expressed in 1/1024 MHz.

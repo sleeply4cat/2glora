@@ -45,6 +45,7 @@ entries:
     capture (espdr_hot)
     stream (espdr_hot)
     dsp (espdr_hot)
+    air14_s3 (espdr_hot)
 
 # The decimator's copy for core 1.
 [mapping:espdr_dsp1]
@@ -66,6 +67,7 @@ entries:
     lora_agc (espdr_hot)
     lora_dsp (espdr_hot)
     lora_fft128_aes3 (espdr_hot)
+    lora_dechirp_s3 (espdr_hot)
     lora_phy (espdr_hot)
     * (espdr_core1_flash)
 

@@ -146,6 +146,100 @@ static inline void lora_resample_pair(const int16_t *pi, const int16_t *pq, cons
 #endif
 }
 
+#if LORA_WIDE_INPUT_DIV3
+/* Phase p emits at p and, for p < 7, also at p + 32. The next input
+ * starts at (p - 7) mod 32. Each byte packs the two tap rows, low first. */
+static const uint8_t wide_rows[32] = {
+    0xa0, 0xb0, 0xb0, 0xb1, 0xc1, 0xc1, 0xc2, 2,
+    2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7,
+    8, 8, 8, 9, 9, 9, 10, 10
+};
+
+#ifdef __XTENSA__
+/* Two outputs from the same 16 samples. Keep the aligned histories in
+ * q0:q1 and q2:q3 for both rows. Only the coefficients change. */
+static inline void wide_pair2(const int16_t *pi, const int16_t *pq,
+                              const int16_t *a, const int16_t *b, int8_t *dst)
+{
+    int i, q, ii, qq;
+#define WIDE_HISTORY(p, x, y) \
+    "ee.ld.128.usar.ip " x ", %[" #p "], 16\n" \
+    "ee.vld.128.ip " y ", %[" #p "], 16\n" \
+    "ee.vld.128.ip q4, %[" #p "], 0\n" \
+    "ee.src.q " x ", " x ", " y "\n" \
+    "ee.src.q " y ", " y ", q4\n"
+#define WIDE_DOT(x, y, v) \
+    "ee.zero.accx\n" \
+    "ee.vmulas.s16.accx " x ", q4\n" \
+    "ee.vmulas.s16.accx " y ", q5\n" \
+    "rur.accx_0 %[" #v "]\n"
+    __asm__ volatile(
+        WIDE_HISTORY(pi, "q0", "q1")
+        WIDE_HISTORY(pq, "q2", "q3")
+        "ee.vld.128.ip q4, %[a], 16\n ee.vld.128.ip q5, %[a], 0\n"
+        WIDE_DOT("q0", "q1", i) WIDE_DOT("q2", "q3", q)
+        "ee.vld.128.ip q4, %[b], 16\n ee.vld.128.ip q5, %[b], 0\n"
+        WIDE_DOT("q0", "q1", ii) WIDE_DOT("q2", "q3", qq)
+        : [pi] "+&a"(pi), [pq] "+&a"(pq), [a] "+&a"(a), [b] "+a"(b),
+          [i] "=&a"(i), [q] "=&a"(q), [ii] "=a"(ii), [qq] "=a"(qq)
+        : : "memory");
+#undef WIDE_DOT
+#undef WIDE_HISTORY
+    dst[0] = lora_resample_clip(i);
+    dst[1] = lora_resample_clip(q);
+    dst[2] = lora_resample_clip(ii);
+    dst[3] = lora_resample_clip(qq);
+}
+#endif
+
+/* A single fixed-rate transition produces one or two clipped IQ pairs.
+ * The caller keeps the two indices local until it publishes the block. */
+static inline __attribute__((always_inline)) unsigned resample_wide_one(
+    struct lora_resampler *r, const int16_t (*table)[16], const int8_t *in,
+    unsigned *index, unsigned *phase, int8_t *dst)
+{
+    unsigned p = (*index - 1) & 15;
+    *index = p;
+    int16_t *pi = r->i + p, *pq = r->q + p;
+    pi[16] = pi[0] = in[0];
+    pq[16] = pq[0] = in[1];
+    unsigned rows = wide_rows[*phase];
+    *phase = (*phase - 7) & 31;
+#ifdef __XTENSA__
+    if (rows >> 4) {
+        wide_pair2(pi, pq, table[rows & 15], table[rows >> 4], dst);
+        return 2;
+    }
+#endif
+    int32_t i, q;
+    lora_resample_pair(pi, pq, table[rows & 15], &i, &q);
+    dst[0] = lora_resample_clip(i);
+    dst[1] = lora_resample_clip(q);
+#ifndef __XTENSA__
+    if (rows >> 4) {
+        lora_resample_pair(pi, pq, table[rows >> 4], &i, &q);
+        dst[2] = lora_resample_clip(i);
+        dst[3] = lora_resample_clip(q);
+        return 2;
+    }
+#endif
+    return 1;
+}
+
+static inline unsigned resample_wide_cs8(struct lora_resampler *r, const int8_t *in,
+                                         unsigned n, int8_t *out)
+{
+    const int16_t (*table)[16] = r->channel_filter ? lora_taps_channel : lora_taps_wide;
+    unsigned index = r->index, phase = r->phase;
+    int8_t *dst = out;
+    for (unsigned k = 0; k < n; ++k)
+        dst += 2 * resample_wide_one(r, table, in + 2 * k, &index, &phase, dst);
+    r->index = index;
+    r->phase = phase;
+    return (dst - out) / 2;
+}
+#endif
+
 /* Input and output counts are complex pairs. A wide upsampling caller
  * supplies room for the additional output. Phase and history cross units. */
 static inline __attribute__((always_inline)) unsigned lora_resample_block(
@@ -169,7 +263,10 @@ static inline __attribute__((always_inline)) unsigned lora_resample_block(
         r->i[index + LORA_RESAMPLE_TAPS] = r->i[index] = i;
         r->q[index + LORA_RESAMPLE_TAPS] = r->q[index] = q;
         while (phase < input_step) {
-            unsigned tap_phase = clock_step ? (phase * 13u) >> 24 : (wide && LORA_WIDE_INPUT_DIV3 ? phase / 3u : phase);
+            /* For the untrimmed 39/32 grid, phase < 39. This multiply
+             * gives floor(phase / 3) over the entire grid. */
+            unsigned tap_phase = clock_step ? (phase * 13u) >> 24 :
+                                 wide && LORA_WIDE_INPUT_DIV3 ? (phase * 43u) >> 7 : phase;
             const int16_t *taps = table[tap_phase];
             int32_t i, q;
             lora_resample_pair(r->i + index, r->q + index, taps, &i, &q);
@@ -196,6 +293,10 @@ static inline __attribute__((always_inline)) unsigned lora_resample_block(
 static inline unsigned lora_resample(struct lora_resampler *r, const uint8_t *in,
                                      unsigned n, uint8_t *out, int wide)
 {
+#if LORA_WIDE_INPUT_DIV3
+    if (wide)
+        return resample_wide_cs8(r, (const int8_t *)in, n, (int8_t *)out);
+#endif
     return lora_resample_block(r, in, n, out, wide, 0, 0);
 }
 

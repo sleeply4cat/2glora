@@ -8,7 +8,7 @@ set(LORA_MODEM_SOURCES lora_agc.c lora_dsp.c lora_demod.c lora_enc.c lora_phy.c 
 list(TRANSFORM LORA_MODEM_SOURCES PREPEND "${2GLORA_MODEM}/")
 
 if(GLORA_FFT_AES3)
-    list(APPEND LORA_MODEM_SOURCES lora_fft128_aes3.S)
+    list(APPEND LORA_MODEM_SOURCES lora_fft128_aes3.S lora_dechirp_s3.S)
 endif()
 idf_component_register(SRCS ${LORA_MODEM_SOURCES} PRIV_REQUIRES rf_config espdr_libc)
 
@@ -19,7 +19,7 @@ idf_component_register(SRCS ${LORA_MODEM_SOURCES} PRIV_REQUIRES rf_config espdr_
 target_compile_options(${COMPONENT_LIB} PRIVATE -O2 ${2GLORA_CFLAGS} ${2GLORA_LIBC_RENAMES})
 
 if(GLORA_FFT_AES3)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE LORA_FFT_FIXED=2 LORA_FFT_AES3=1)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE LORA_FFT_FIXED=2 LORA_FFT_AES3=1 LORA_DECHIRP_S3=1)
 endif()
 
 if(GLORA_RX_BANKS STREQUAL "2")

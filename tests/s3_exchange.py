@@ -170,7 +170,8 @@ def run(dut, peer, role, lengths):
     if role == "companion":
         app(dut, b"\x16\x03", 13)
         assert len(app(dut, b"\x01" + bytes(7), 5)) >= 36
-        app(dut, b"\x04", 2)
+        # Complete contact sync without downloading or modifying saved contacts.
+        app(dut, b"\x04" + bytes.fromhex("ffffffff"), 2)
         app(dut, expected=4)
     for sf in [7, 6, 8]:
         for bw in [125000, 203125, 62500]:

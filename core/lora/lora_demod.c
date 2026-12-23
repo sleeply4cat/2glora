@@ -697,6 +697,7 @@ struct demod_state {
 #endif
 
     int8_t *ring[2];
+    int8_t *odd_dst;     /* set by the even sample, valid across a block boundary */
     uint32_t write_abs; /* chip samples since begin; both phases share it */
     uint32_t scan_abs;  /* next detector window */
 #if LORA_RX_SPLIT
@@ -711,8 +712,8 @@ struct demod_state {
     /* feed: the last 32 samples at 250 ksps, one int32 word each (I in the
      * low half, Q in the high half, Q(FEED_FRAC_BITS)); sample k lies at k & 31 and again
      * 32 words later, so the filter reads one straight run backwards. The
-     * vector unit reads whole 16-byte vectors, up to eight words past the
-     * run: the last eight words are padding (LORA_FEED_PIE). */
+     * vector unit reads whole 16-byte vectors, including padding past the
+     * end of the duplicated history (LORA_FEED_PIE). */
     int32_t hist[72];
 #if RX_OUTER_BAND
     int quadrature, pair_energy;
@@ -1592,18 +1593,27 @@ static void ac_chip(unsigned c, int ir, int iq)
  * continuation of each phase, stored in the reserved spectral bank. */
 static inline void write_chip(unsigned phase, int8_t re, int8_t im)
 {
-    int8_t *r = dm.ring[phase];
+    int8_t *r = dm.odd_dst;
+    if (!phase) {
+        int8_t **rings = dm.ring;
 #if RX_HISTORY_EXTRA
-    unsigned pos = dm.history_pos;
-    if (pos >= LORA_DEM_RING_CHIPS) {
-        r = RX_HISTORY_TAIL[phase];
-        pos -= LORA_DEM_RING_CHIPS;
-    }
+        unsigned pos = dm.history_pos;
+        if (pos >= LORA_DEM_RING_CHIPS) {
+            pos -= LORA_DEM_RING_CHIPS;
+            r = RX_HISTORY_TAIL[0] + 2 * pos;
+            dm.odd_dst = RX_HISTORY_TAIL[1] + 2 * pos;
+        } else
 #else
-    unsigned pos = dm.write_abs % LORA_DEM_RING_CHIPS;
+        unsigned pos = dm.write_abs % LORA_DEM_RING_CHIPS;
 #endif
-    r[2u * pos] = re;
-    r[2u * pos + 1u] = im;
+        {
+            r = rings[0] + 2 * pos;
+            dm.odd_dst = rings[1] + 2 * pos;
+        }
+    }
+    /* Ring and tail start on word boundaries. Store each IQ pair together. */
+    const int8_t iq[2] = {re, im};
+    __builtin_memcpy(__builtin_assume_aligned(r, 2), iq, sizeof iq);
 #if LORA_DETECT_AC
     if (!phase)
         ac_chip(dm.write_abs, re, im);
@@ -1630,7 +1640,7 @@ static inline void write_chip(unsigned phase, int8_t re, int8_t im)
 /* Taps for the vector unit: five vectors of four packed samples, in time
  * order x[k-16] .. x[k] and the three words past them; per vector, I: the
  * sample's tap in its I half and zero in its Q half, Q: the other way round. */
-static int32_t feed_vtaps[2][20] __attribute__((aligned(16)));
+static int32_t feed_vtaps[4][2][20] __attribute__((aligned(16)));
 #endif
 
 static void feed_init(void)
@@ -1642,13 +1652,12 @@ static void feed_init(void)
 
     }
 #if LORA_FEED_PIE
-    for (unsigned v = 0; v < 5u; v++)
-        for (unsigned m = 0; m < 4u; m++) {
-            /* vector v, word m is sample x[k - j] */
-            int j = 16 - (int)(4u * v + m);
-            int32_t c = j >= 0 ? (int32_t)(int16_t)dm.ftap[j] : 0;
-            feed_vtaps[0][4u * v + m] = (int32_t)(uint32_t)(uint16_t)c;
-            feed_vtaps[1][4u * v + m] = (int32_t)((uint32_t)(uint16_t)c << 16);
+    for (unsigned offset = 0; offset < 4; ++offset)
+        for (unsigned lane = 0; lane < 20; ++lane) {
+            unsigned tap = 16u + offset - lane;
+            uint32_t c = tap < LORA_DEC_TAPS ? (uint16_t)dm.ftap[tap] : 0u;
+            feed_vtaps[offset][0][lane] = (int32_t)c;
+            feed_vtaps[offset][1][lane] = (int32_t)(c << 16);
         }
 #endif
 }
@@ -1675,40 +1684,38 @@ FIR_SCALAR_CODE void feed_fir_scalar(const int32_t *hp, int32_t *pai, int32_t *p
 }
 
 #if LORA_FEED_PIE
-/* The same sum on the ESP32-S3's vector unit. Six aligned vectors from the
- * 16-byte boundary below x[k-16] cover the twenty words from there; ee.src.q
- * shifts each pair down by the boundary offset (SAR, set by ee.ld.128.usar)
- * into the five vectors of the run, the last ending in x[k] and the three
- * words of padding past it, which the zero taps drop. Each ee.vmulas.s16.accx
- * multiplies eight signed halfwords pairwise and adds the products to the
- * 40-bit ACCX: five per component. The sums are integers, so the order of the
- * products does not matter and the result is the scalar loop's. */
+/* Shift the taps at setup instead of shifting each data vector at runtime.
+ * The 17 samples always fit into five aligned vectors: at most three
+ * preceding words and the trailing padding have zero coefficients. */
 static inline __attribute__((always_inline)) void feed_fir_pie(const int32_t *hp, int32_t *pai, int32_t *paq)
 {
-    const int32_t *w = hp - 16;
-    const int32_t *ti = feed_vtaps[0], *tq = feed_vtaps[1];
+    uintptr_t first = (uintptr_t)(hp - 16);
+    const int32_t *w = (const int32_t *)(first & ~(uintptr_t)15u);
+    const int32_t (*taps)[20] = feed_vtaps[(first & 15u) / sizeof(*w)];
+    /* I and Q taps are contiguous. The last I MAC loads the first Q
+     * vector, and the last Q MAC stops exactly at the end of the table. */
+    const int32_t *t = taps[0];
     int32_t ri, rq;
     __asm__ volatile(
-        "ee.ld.128.usar.ip q0, %[w], 16\n"
-        "ee.vld.128.ip q1, %[w], 16\n ee.vld.128.ip q2, %[w], 16\n ee.vld.128.ip q3, %[w], 16\n"
-        "ee.vld.128.ip q4, %[w], 16\n ee.vld.128.ip q5, %[w], 0\n"
-        "ee.src.q q0, q0, q1\n ee.src.q q1, q1, q2\n ee.src.q q2, q2, q3\n ee.src.q q3, q3, q4\n"
-        "ee.src.q q4, q4, q5\n"
+        "ee.vld.128.ip q0, %[w], 16\n ee.vld.128.ip q1, %[w], 16\n"
+        "ee.vld.128.ip q2, %[w], 16\n ee.vld.128.ip q3, %[w], 16\n"
+        "ee.vld.128.ip q4, %[w], 0\n"
+        "ee.vld.128.ip q5, %[t], 16\n"
         "ee.zero.accx\n"
-        "ee.vld.128.ip q5, %[ti], 16\n ee.vmulas.s16.accx q0, q5\n"
-        "ee.vld.128.ip q5, %[ti], 16\n ee.vmulas.s16.accx q1, q5\n"
-        "ee.vld.128.ip q5, %[ti], 16\n ee.vmulas.s16.accx q2, q5\n"
-        "ee.vld.128.ip q5, %[ti], 16\n ee.vmulas.s16.accx q3, q5\n"
-        "ee.vld.128.ip q5, %[ti], 0\n ee.vmulas.s16.accx q4, q5\n"
+        "ee.vmulas.s16.accx.ld.ip q5, %[t], 16, q0, q5\n"
+        "ee.vmulas.s16.accx.ld.ip q5, %[t], 16, q1, q5\n"
+        "ee.vmulas.s16.accx.ld.ip q5, %[t], 16, q2, q5\n"
+        "ee.vmulas.s16.accx.ld.ip q5, %[t], 16, q3, q5\n"
+        "ee.vmulas.s16.accx.ld.ip q5, %[t], 16, q4, q5\n"
         "rur.accx_0 %[ri]\n"
         "ee.zero.accx\n"
-        "ee.vld.128.ip q5, %[tq], 16\n ee.vmulas.s16.accx q0, q5\n"
-        "ee.vld.128.ip q5, %[tq], 16\n ee.vmulas.s16.accx q1, q5\n"
-        "ee.vld.128.ip q5, %[tq], 16\n ee.vmulas.s16.accx q2, q5\n"
-        "ee.vld.128.ip q5, %[tq], 16\n ee.vmulas.s16.accx q3, q5\n"
-        "ee.vld.128.ip q5, %[tq], 0\n ee.vmulas.s16.accx q4, q5\n"
+        "ee.vmulas.s16.accx.ld.ip q5, %[t], 16, q0, q5\n"
+        "ee.vmulas.s16.accx.ld.ip q5, %[t], 16, q1, q5\n"
+        "ee.vmulas.s16.accx.ld.ip q5, %[t], 16, q2, q5\n"
+        "ee.vmulas.s16.accx.ld.ip q5, %[t], 16, q3, q5\n"
+        "ee.vmulas.s16.accx q4, q5\n"
         "rur.accx_0 %[rq]\n"
-        : [w] "+a"(w), [ti] "+a"(ti), [tq] "+a"(tq), [ri] "=a"(ri), [rq] "=a"(rq)
+        : [w] "+&a"(w), [t] "+a"(t), [ri] "=&a"(ri), [rq] "=a"(rq)
         :
         : "memory");
     *pai = ri;
@@ -1734,7 +1741,17 @@ static int frame_busy(void)
 }
 #endif
 
-static inline __attribute__((always_inline)) void feed_fixed(int xr, int xi, int steady_wide)
+/* Profile selection is constant while an input block is consumed. */
+static inline int feed_direct(void)
+{
+#if LORA_RX_SPLIT && LORA_RX_PRECISION && LORA_WIDE_INPUT_DIV3
+    if (dm.split && (bandwidth_hz == NBLORA_BW_NARROW || bandwidth_hz == NBLORA_BW_WIDE))
+        return 1;
+#endif
+    return use_coherent();
+}
+
+static inline __attribute__((always_inline)) void feed_fixed(int xr, int xi, int steady_wide, int direct)
 {
     unsigned k = dm.feed_k;
 #if LORA_STREAM_CONJ
@@ -1931,21 +1948,23 @@ static inline __attribute__((always_inline)) void feed_fixed(int xr, int xi, int
     LORA_COST_SAMPLE();
 
     unsigned phase = k & 1u;
-    if (k < 2u * FIR_DELAY + phase)
+    if (k < 2u * FIR_DELAY)
         return;
     const int32_t *hp = dm.hist + p + 32u; /* hp[0] is sample k, hp[-j] sample k - j */
     int32_t ai, aq;
     /* Preserve the group delay when the polyphase output is used
      * directly. A second FIR attenuates off-centre narrow-band chirps. */
-    if (use_coherent()
-#if LORA_RX_SPLIT && LORA_RX_PRECISION && LORA_WIDE_INPUT_DIV3
-        || (dm.split && (bandwidth_hz == NBLORA_BW_NARROW ||
-                         bandwidth_hz == NBLORA_BW_WIDE))
-#endif
-    ) {
+    if (direct) {
         uint32_t raw = (uint32_t)hp[-(int)FIR_DELAY];
-        ai = (int16_t)raw * 32768;
-        aq = (int16_t)(raw >> 16) * 32768;
+        /* Direct Q15 samples have 15 zero low bits. Fold the exact
+         * compact-history shift into the multiplier before rounding. */
+        int gain = 32768;
+#if LORA_RX_PRECISION
+        if (dm.compact_history)
+            gain = 77 * 256;
+#endif
+        ai = (int16_t)raw * gain;
+        aq = (int16_t)(raw >> 16) * gain;
     } else {
 #if LORA_FEED_PIE
         feed_fir_pie(hp, &ai, &aq);
@@ -1962,19 +1981,18 @@ static inline __attribute__((always_inline)) void feed_fixed(int xr, int xi, int
             aq = (aq >> 1) + (int16_t)(center >> 16) * 16384;
         }
 #endif
-    }
 #if LORA_RX_PRECISION
-    if (dm.compact_history) {
-        /* 77/128 is about 0.60. Shift first to fit the 32-bit product. */
-        ai = (ai >> 7) * 77;
-        aq = (aq >> 7) * 77;
-    }
+        if (dm.compact_history) {
+            ai = (ai >> 7) * 77;
+            aq = (aq >> 7) * 77;
+        }
 #endif
+    }
     const unsigned bits = 15u + FEED_FRAC_BITS;
     ai = (ai + (1 << (bits - 1u))) >> bits;
     aq = (aq + (1 << (bits - 1u))) >> bits;
 #if LORA_RX_PRECISION
-    dm.history_clipped += (unsigned)(ai > 126 || ai < -126 || aq > 126 || aq < -126);
+    dm.history_clipped += ((unsigned)(ai + 126) > 252u) | ((unsigned)(aq + 126) > 252u);
 #endif
     if (ai > 126)
         ai = 126;
@@ -1986,9 +2004,9 @@ static inline __attribute__((always_inline)) void feed_fixed(int xr, int xi, int
         aq = -126;
     write_chip(phase, (int8_t)ai, (int8_t)aq);
 }
-static void feed_sample(int xr, int xi)
+static void feed_sample(int xr, int xi, int direct)
 {
-    feed_fixed(xr, xi, 0);
+    feed_fixed(xr, xi, 0, direct);
 }
 
 #else
@@ -1996,8 +2014,11 @@ static void feed_init(void)
 {
 }
 
-static void feed_sample(float xr, float xi)
+static inline int feed_direct(void) { return 0; }
+
+static void feed_sample(float xr, float xi, int direct)
 {
+    (void)direct;
     unsigned k = dm.feed_k;
 #if LORA_STREAM_CONJ
     xi = -xi; /* LO - RF in, RF - LO from here on */
@@ -2022,7 +2043,7 @@ static void feed_sample(float xr, float xi)
     LORA_COST_SAMPLE();
 
     unsigned phase = k & 1u;
-    if (k < 2u * FIR_DELAY + phase)
+    if (k < 2u * FIR_DELAY)
         return;
     float ar = 0, ai = 0;
     for (unsigned j = 0; j < LORA_DEC_TAPS; j++) {
@@ -2049,7 +2070,7 @@ static void feed_sample(float xr, float xi)
 #endif
 
 #if defined(ESPDR_STANDARD_PHY) && LORA_RX_PRECISION
-static void feed_clock_sample(int16_t i, int16_t q)
+static void feed_clock_sample(int16_t i, int16_t q, int direct)
 {
     struct lora_clock *clock = &clock_trim;
     for (unsigned k = 0; k < 3u; k++) {
@@ -2063,61 +2084,99 @@ static void feed_clock_sample(int16_t i, int16_t q)
     while (clock->phase < LORA_CLOCK_ONE) {
         int32_t fraction = (int32_t)(clock->phase >> 12);
         feed_sample(lora_input_limit(lora_clock_interpolate(clock->i, fraction)),
-                    lora_input_limit(lora_clock_interpolate(clock->q, fraction)));
+                    lora_input_limit(lora_clock_interpolate(clock->q, fraction)), direct);
         clock->phase += clock_step;
     }
     clock->phase -= LORA_CLOCK_ONE;
 }
 #endif
 
+#if defined(ESPDR_STANDARD_PHY) && LORA_RX_SPLIT && LORA_RX_PRECISION && LORA_FEED_FIXED && LORA_AGC && LORA_RX_FOLLOW_DC && LORA_WIDE_INPUT_DIV3
+#define FUSED_CS8 1
+static inline int wide_steady(void)
+{
+    return dm.dc_k > 1024 && dm.dc_ready && !lora_agc_state.enabled &&
+           !lora_agc_state.hold_steps && !lora_agc_state.pending;
+}
+
+/* Keep the same clipping boundary and feed order without storing a block.
+ * The AGC/DC path is selected once, just as in feed(). */
+static inline __attribute__((always_inline)) void feed_resampled(
+    struct lora_resampler *r, const int8_t *in, unsigned n)
+{
+    const int16_t (*table)[16] = r->channel_filter ? lora_taps_channel : lora_taps_wide;
+    unsigned index = r->index, phase = r->phase;
+    for (unsigned k = 0; k < n; ++k) {
+        int8_t dst[4];
+        unsigned count = resample_wide_one(r, table, in + 2 * k, &index, &phase, dst);
+        for (unsigned j = 0; j < count; ++j)
+            feed_fixed(dst[2*j] * (int)INPUT_SCALE, dst[2*j + 1] * (int)INPUT_SCALE, 0, 1);
+    }
+    r->index = index;
+    r->phase = phase;
+}
+#endif
+
 static void feed(const uint8_t *samples, unsigned n)
 {
-#if LORA_RX_SPLIT && LORA_FEED_FIXED && LORA_AGC && LORA_RX_FOLLOW_DC && LORA_WIDE_INPUT_DIV3
+#if FUSED_CS8
     /* All of these conditions are invariant within the current input unit.
      * The 39/32 resampler has already filtered the wide channel. */
-    if (bandwidth_hz == NBLORA_BW_WIDE && dm.split &&
-        dm.dc_k > 1024 && dm.dc_ready && !lora_agc_state.enabled &&
-        !lora_agc_state.hold_steps && !lora_agc_state.pending) {
+    if (bandwidth_hz == NBLORA_BW_WIDE && dm.split && wide_steady()) {
         for (unsigned i = 0; i < n; ++i)
             feed_fixed((int8_t)samples[2 * i] * (int)INPUT_SCALE,
-                       (int8_t)samples[2 * i + 1] * (int)INPUT_SCALE, 1);
+                       (int8_t)samples[2 * i + 1] * (int)INPUT_SCALE, 1, 1);
         return;
     }
 #endif
+    const int direct = feed_direct();
     for (unsigned i = 0; i < n; i++) {
 #if LORA_RX_PRECISION
         int re = (int)(int8_t)samples[2 * i] * (int)INPUT_SCALE;
         int im = (int)(int8_t)samples[2 * i + 1] * (int)INPUT_SCALE;
 #ifdef ESPDR_STANDARD_PHY
         if (clock_tenths_ppm && bandwidth_hz != NBLORA_BW_WIDE)
-            feed_clock_sample((int16_t)re, (int16_t)im);
+            feed_clock_sample((int16_t)re, (int16_t)im, direct);
         else
 #endif
-            feed_sample(re, im);
+            feed_sample(re, im, direct);
 #else
-        feed_sample((int8_t)samples[2 * i], (int8_t)samples[2 * i + 1]);
+        feed_sample((int8_t)samples[2 * i], (int8_t)samples[2 * i + 1], direct);
 #endif
     }
 }
 
 #if LORA_RX_PRECISION
+static inline unsigned unpack_cs16(const uint8_t *p, int gain, int16_t *pair)
+{
+    int32_t re = (int16_t)(p[0] | (p[1] << 8)) * gain;
+    int32_t im = (int16_t)(p[2] | (p[3] << 8)) * gain;
+    pair[0] = lora_input_limit(re);
+    pair[1] = lora_input_limit(im);
+    /* Count samples that would have exceeded CS8 after rounding. */
+    return (uint32_t)(re + 1028) >= 2048u || (uint32_t)(im + 1028) >= 2048u;
+}
+
 static void feed_cs16(const uint8_t *samples, unsigned n, unsigned frac_bits)
 {
     const unsigned wide = bandwidth_hz == NBLORA_BW_WIDE;
+    const int direct = feed_direct();
+    const int gain = 1 << (LORA_INPUT_FRAC_BITS - frac_bits);
+    unsigned over = 0;
+    if (bandwidth_hz == NBLORA_BW_DEFAULT && !clock_tenths_ppm) {
+        for (unsigned i = 0; i < n; i++) {
+            int16_t iq[2];
+            over += unpack_cs16(samples + 4u * i, gain, iq);
+            feed_sample(iq[0], iq[1], direct);
+        }
+        dm.cs8_overrange += over;
+        return;
+    }
+
     int16_t iq[2u * (FEED_STEP + LORA_WIDE_EXTRA)];
     int16_t *source = iq + (wide ? 2u * LORA_WIDE_EXTRA : 0u);
-    int gain = 1 << (LORA_INPUT_FRAC_BITS - frac_bits);
-    unsigned over = 0;
-    for (unsigned i = 0; i < n; i++) {
-        const uint8_t *p = samples + 4u * i;
-        int32_t re = (int16_t)(p[0] | (p[1] << 8)) * gain;
-        int32_t im = (int16_t)(p[2] | (p[3] << 8)) * gain;
-        /* Count samples that would have exceeded CS8 after rounding. */
-        over += (unsigned)((uint32_t)(re + 1028) >= 2048u ||
-                           (uint32_t)(im + 1028) >= 2048u);
-        source[2u * i] = lora_input_limit(re);
-        source[2u * i + 1u] = lora_input_limit(im);
-    }
+    for (unsigned i = 0; i < n; i++)
+        over += unpack_cs16(samples + 4u * i, gain, source + 2u * i);
     dm.cs8_overrange += over;
     if (wide && clock_tenths_ppm)
         n = lora_resample_wide_clock(&resampler, (const uint8_t *)source, n, (uint8_t *)iq, 1, clock_step_wide);
@@ -2125,10 +2184,10 @@ static void feed_cs16(const uint8_t *samples, unsigned n, unsigned frac_bits)
         n = lora_resample_precise(&resampler, source, n, iq, wide);
     if (clock_tenths_ppm && bandwidth_hz != NBLORA_BW_WIDE) {
         for (unsigned i = 0; i < n; i++)
-            feed_clock_sample(iq[2u * i], iq[2u * i + 1u]);
+            feed_clock_sample(iq[2u * i], iq[2u * i + 1u], direct);
     } else {
         for (unsigned i = 0; i < n; i++)
-            feed_sample(iq[2u * i], iq[2u * i + 1u]);
+            feed_sample(iq[2u * i], iq[2u * i + 1u], direct);
     }
 }
 #endif
@@ -4432,6 +4491,13 @@ static int feed_step(void)
     {
         const uint8_t *samples = RX_SLOTS[s] + 2u * dm.slot_pos;
 #ifdef ESPDR_STANDARD_PHY
+#if FUSED_CS8
+        /* During DC acquisition the generic feed has more work per
+         * sample. Once settled, the two compact block loops are faster. */
+        if (bandwidth_hz == NBLORA_BW_WIDE && !clock_tenths_ppm && dm.split && !wide_steady())
+            feed_resampled(&resampler, (const int8_t *)samples, take);
+        else
+#endif
         if (bandwidth_hz != NBLORA_BW_DEFAULT) {
             uint8_t converted[2u * (FEED_STEP + LORA_WIDE_EXTRA)];
             unsigned out;
@@ -4944,12 +5010,17 @@ void air14_publish(const uint8_t *data, unsigned n, unsigned start, unsigned pha
 void air14_residual_fft(const unsigned *src, int8_t *sample, int16_t *fft, int16_t *bins)
 {
 #if LORA_RX_SPLIT && LORA_RX_PRECISION && LORA_SPECTRAL_RX && LORA_FFT_AES3 && (LORA_RUNTIME_SF || LORA_SF == 7)
+#ifdef LORA_DECHIRP_S3
+    lora_chip_fft_archive(&RX_DSP, src, fft);
+    (void)sample;
+#else
     for (unsigned k = 0; k < 128; ++k) {
         unsigned v = src[k];
         sample[2 * k] = (int8_t)v;
         sample[2 * k + 1] = (int8_t)(v >> 8);
     }
     lora_chip_fft_bins(&RX_DSP, sample, fft);
+#endif
     for (unsigned k = 0; k < 128; ++k) {
         unsigned j = RX_DSP.fft_rev[k];
         bins[2 * k] = fft[2 * j];

@@ -138,6 +138,10 @@ void lora_dsp_cache_rotation(lora_dsp_t *dsp, const float *rotation, int16_t *q_
 /* Acquisition FFT of one upchirp window, stored in bit-reversed order.
  * bins must be 16-byte aligned for the vector kernel. */
 void lora_chip_fft_bins(const lora_dsp_t *dsp, const int8_t *xs, int16_t *bins);
+#ifdef LORA_DECHIRP_S3
+/* SF7 SIC: phase zero is in the low halfword of each archive word. */
+void lora_chip_fft_archive(const lora_dsp_t *dsp, const unsigned *src, int16_t *bins);
+#endif
 #if !LORA_RX_Q15
 /* One unrotated, dechirped spectrum. Both outputs are in natural bin order;
  * iq contains interleaved signed complex Q15 FFT values. */

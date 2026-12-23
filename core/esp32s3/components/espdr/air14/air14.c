@@ -29,7 +29,8 @@ static uint8_t whitening[256], codes[4][16];
 /* CR 4/5 through 4/7 have at most C(m,4) bases. The extended
  * Hamming code has 56 independent four-column subsets. */
 static const unsigned basis_offset[] = {0, 5, 5 + 15, 5 + 15 + 35};
-static uint8_t basis_store[5 + 15 + 35 + 56][16], other[56][4];
+static _Alignas(4) uint8_t basis_store[5 + 15 + 35 + 56][16];
+static uint8_t other[56][4];
 static uint8_t (*bases)[16];
 static unsigned counts[4];
 static unsigned nbases;
@@ -85,6 +86,14 @@ static void prepare_code(unsigned m)
 typedef struct {
     float r, i;
 } pair;
+#ifdef AIR14_S3_ASM
+extern void air14_pack_input(int16_t *, const int8_t *, const pair *, pair *, const pair *);
+extern float air14_score_magnitudes(float *, const pair *, unsigned);
+extern void air14_shift_span(pair *, const pair *, unsigned, pair *, const pair *);
+extern void air14_shift(pair *, const pair *, unsigned, const pair *, const pair *);
+extern void air14_fft_rows(pair *, const pair *, unsigned, unsigned, unsigned, int);
+extern void air14_fft_columns(pair *, const pair *, unsigned, unsigned, unsigned, int);
+#endif
 /* A symbol reference remains live through subtraction only. After the
  * last symbol the residual FFT takes ownership of the same internal RAM. */
 typedef union {
@@ -308,18 +317,23 @@ static __attribute__((noinline)) void IRAM_ATTR basis_step(workspace *w, search_
 /* Punctured codes and CR 4/5. Pack each generator row into the
  * bytes of two words. XOR once per rank instead of once per column.
  * Lower ranks cannot raise the bound. Preserve tie and summation order. */
-static void short_step(workspace *w, search_state *q, unsigned b)
+static void IRAM_ATTR __attribute__((noinline, aligned(16))) short_step(workspace *w, search_state *q, unsigned b)
 {
     const uint8_t *p = bases[b];
     uint32_t lo[4][3], hi[4][3];
     unsigned m = width;
+    /* prepare_code already packs one generator column per byte and
+     * zeros unused columns. Extract a whole bit plane in two words. */
+    uint32_t left, right;
+    __builtin_memcpy(&left, p + 8, 4);
+    __builtin_memcpy(&right, p + 12, 4);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    left = __builtin_bswap32(left);
+    right = __builtin_bswap32(right);
+#endif
     for (unsigned k = 0; k < 4; k++) {
-        unsigned l = 0, h = 0;
-        for (unsigned j = 0; j < m; j++)
-            if (p[8+j] & (1u << k)) {
-                if (j < 4) l |= 1u << (8*j);
-                else h |= 1u << (8*(j-4));
-            }
+        unsigned l = (left >> k) & 0x01010101u;
+        unsigned h = (right >> k) & 0x01010101u;
         for (unsigned r = 0; r < 3; r++) {
             unsigned v = q->tops[p[k]][r];
             lo[k][r] = l * v;
@@ -476,6 +490,9 @@ typedef struct {
     uint8_t scratch[MAX_BYTES];
 } receiver;
 static receiver *q;
+#ifdef AIR14_S3_ASM
+#include "air14_transfer.inc"
+#endif
 static int8_t *pool;
 #define snapshot_at(i) (pool + (i) * 4 * chips)
 enum {
@@ -591,13 +608,20 @@ void air14_init(void)
             goto failed;
     }
     archive_stats[2] = 16 * row_bytes;
+#ifdef AIR14_S3_ASM
+    q->fft = heap_caps_aligned_alloc(64, 8 * sizeof *q->fft, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
     q->fft = heap_caps_malloc(8 * sizeof *q->fft, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
     headers = heap_caps_malloc(1020 * 8, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     q->reference =
         heap_caps_malloc((POOL_BYTES / (64 * 4 * 165) + 1) * MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     q->delivered = heap_caps_malloc(32 * MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!q->delivered || !q->reference || !headers || !q->fft)
         goto failed;
+#ifdef AIR14_S3_ASM
+    init_transfer();
+#endif
     lora_whitening_seq(whitening, 256);
     for (unsigned m = 1; m <= 4; m++)
         for (unsigned n = 0; n < 16; n++)
@@ -822,7 +846,7 @@ static pair rotate14(const workspace *w, float bins)
     float x = (bins - i) * (-6.28318530718f / N);
     return mul(w->tw[(unsigned)i & (N - 1)], (pair){1 - .5f * x * x, x * (1 - x * x / 6)});
 }
-static void butterflies(pair *a, const pair *tw, unsigned n, unsigned h, int inv)
+static void IRAM_ATTR __attribute__((noinline, aligned(16))) butterflies(pair *a, const pair *tw, unsigned n, unsigned h, int inv)
 {
     /* Unit twiddles need no rotation. For wide stages traverse both
      * half-spans linearly to avoid restarting a loop per butterfly. */
@@ -834,6 +858,13 @@ static void butterflies(pair *a, const pair *tw, unsigned n, unsigned h, int inv
         }
         return;
     }
+#ifdef AIR14_S3_ASM
+    unsigned groups = n / (2 * h), stride = (chips / h) * sizeof(*tw);
+    if (h >= 16)
+        air14_fft_rows(a, tw, h, groups, stride, inv);
+    else
+        air14_fft_columns(a, tw, h, groups, stride, inv);
+#else
     if (h >= 16) {
         unsigned stride = chips / h;
         for (unsigned base = 0; base < n; base += h * 2) {
@@ -858,6 +889,7 @@ static void butterflies(pair *a, const pair *tw, unsigned n, unsigned h, int inv
             a[j + h] = (pair){l.r - r.r, l.i - r.i};
         }
     }
+#endif
 }
 /* Snapshot rows are owned only by active/pending jobs. Removing a job
  * releases its interval without a free list or a heap operation. */
@@ -1230,7 +1262,7 @@ unsigned air14_packet_power(void)
     return sum;
 }
 
-static void copy_row(int8_t *dst, unsigned at, unsigned count)
+static void IRAM_ATTR __attribute__((noinline, aligned(16))) copy_row(int8_t *dst, unsigned at, unsigned count)
 {
     unsigned *out = (unsigned *)dst, pos = ring_index(at);
     for (unsigned i = 0; i < count; i++) {
@@ -1302,6 +1334,30 @@ static int direct_first_pass(const job *a)
      * chronological phase tracker for every clear coherent header. */
     return a->bytes && (coherent_profile || a->bytes >= 64 || history > NORMAL_HISTORY ||
                         (narrow_profile && sf == 8)) && a->clear && !a->trial;
+}
+
+#ifdef AIR14_S3_ASM
+static pair phase_dma, step_dma;
+#endif
+static float projection_delta(const job *a)
+{
+    static const int slope[] = {0, -48, 48, -40, 40};
+    static const float offset[] = {0, -.4f, .4f};
+    float delta = a->frac;
+    if (!a->bytes)
+        delta += .45f * ((int)(q->pass % 3) - 1);
+    else {
+        unsigned grid = q->order[q->trial];
+        if (grid < 15)
+            delta += offset[grid % 3] + (q->row + 20.75f) * N * slope[grid / 3] * 1.e-6f;
+        else {
+            /* Intermediate time offsets for long SF8 frames. Measure
+             * the slope in samples across this frame only. */
+            int samples = (int)((grid - 15) / 2 + 1);
+            delta += (grid & 1 ? -samples : samples) * (q->row + 20.75f) / (a->rows + 20.75f);
+        }
+    }
+    return delta;
 }
 
 static int step14(void)
@@ -1474,6 +1530,9 @@ static int step14(void)
         unsigned begin = q->input_begin, end = begin + 128;
         if (q->fast) {
             pair u = begin ? q->rotation : (pair){1, 0};
+#ifdef AIR14_S3_ASM
+            air14_pack_input(packed14(w) + 2 * begin, row + 2 * begin, w->rot + begin, &u, &q->step);
+#else
             for (unsigned i = begin; i < end; i++) {
                 const int8_t *p = row + 2 * i;
                 pair v = mul((pair){p[0], p[1]}, mul(w->rot[i], u));
@@ -1487,6 +1546,7 @@ static int step14(void)
 #endif
                 u = mul(u, q->step);
             }
+#endif
             q->rotation = u;
         } else
             for (unsigned i = begin; i < end; i++) {
@@ -1598,6 +1658,26 @@ static int step14(void)
     case CACHE_WRITE: {
         /* A whole SF8 projection spans 4096 PSRAM bytes. Yield between
          * cache-line groups even when the bus is cold. */
+#ifdef AIR14_S3_ASM
+        /* Start in the upper half, just like air14_shift. GDMA owns
+         * block k while the CPU rotates the preceding 64 pairs. */
+        unsigned k = (q->chunk + chips) & (N - 1);
+        pair *cached = q->fft[q->pilot ? q->pilot - 1 : q->row] + k;
+        pair *hot = w->a + k;
+        if (q->stage == CACHE_READ)
+            copy_start(hot, cached);
+        else
+            copy_start(cached, hot);
+        if (!q->chunk) {
+            float delta = projection_delta(a);
+            step_dma = rotate14(w, -delta);
+            phase_dma = rotate14(w, delta * chips);
+        } else {
+            unsigned prev = (k - 64) & (N - 1);
+            air14_shift_span(w->a + prev, w->chirp + prev, 64, &phase_dma, &step_dma);
+        }
+        copy_end();
+#else
         pair *cached = q->fft[q->pilot ? q->pilot - 1 : q->row] + q->chunk;
         pair *hot = w->a + q->chunk;
         if (q->stage == CACHE_READ)
@@ -1606,34 +1686,33 @@ static int step14(void)
         else
             for (unsigned i = 0; i < 64; i++)
                 cached[i] = hot[i];
+#endif
         q->chunk += 64;
         if (q->chunk == N)
             q->stage = SHIFT;
         break;
     }
     case SHIFT: {
-        static const int slope[] = {0, -48, 48, -40, 40};
-        static const float offset[] = {0, -.4f, .4f};
-        float delta = a->frac;
-        if (!a->bytes)
-            delta += .45f * ((int)(q->pass % 3) - 1);
-        else {
-            unsigned grid = q->order[q->trial];
-            if (grid < 15)
-                delta += offset[grid % 3] + (q->row + 20.75f) * N * slope[grid / 3] * 1.e-6f;
-            else {
-                /* Intermediate time offsets for long SF8 frames. Measure
-                 * the slope in samples across this frame only. */
-                int samples = (int)((grid - 15) / 2 + 1);
-                delta += (grid & 1 ? -samples : samples) * (q->row + 20.75f) / (a->rows + 20.75f);
-            }
+#ifdef AIR14_S3_ASM
+        /* Plain FORWARD leaves chunk at zero. A cached projection has
+         * just one span left after the final transfer. */
+        if (q->chunk == N) {
+            air14_shift_span(w->a + chips - 64, w->chirp + chips - 64, 64, &phase_dma, &step_dma);
+            q->stage = FOLD;
+            break;
         }
+#endif
+        float delta = projection_delta(a);
         pair step = rotate14(w, -delta), rot = rotate14(w, delta * chips);
+#ifdef AIR14_S3_ASM
+        air14_shift(w->a, w->chirp, chips, &rot, &step);
+#else
         for (unsigned j = 0; j < N; j++) {
             unsigned k = (j + chips) & (N - 1);
             w->a[k] = mul(w->a[k], mul(rot, w->chirp[k]));
             rot = mul(rot, step);
         }
+#endif
         q->stage = FOLD;
         break;
     }
@@ -1654,11 +1733,15 @@ static int step14(void)
         float sum = 0, *out = w->score[!a->bytes              ? q->row
                                        : q->pilot && q->probe ? q->pilot - 1
                                                               : (q->row - 8) % width];
+#ifdef AIR14_S3_ASM
+        sum = air14_score_magnitudes(out, q->temp, chips);
+#else
         for (unsigned i = 0; i < chips; i++) {
             pair v = q->temp[(-i) & (chips - 1)];
             out[i] = sqrtf(v.r * v.r + v.i * v.i);
             sum += out[i] * out[i];
         }
+#endif
         float scale = sqrtf((float)chips / (sum + 1.e-9f));
         for (unsigned i = 0; i < chips; i++)
             out[i] *= scale;

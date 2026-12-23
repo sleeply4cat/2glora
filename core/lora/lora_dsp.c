@@ -253,13 +253,21 @@ void lora_fft128_aes3(int16_t *data, unsigned size, const int16_t *tw)
 }
 #endif
 
+#ifdef LORA_DECHIRP_S3
+extern void lora_dechirp_s3(int16_t *, const int8_t *, const int16_t *, unsigned);
+#endif
+
 #if LORA_RX_Q15
 static unsigned aes3_window(const lora_dsp_t *dsp, const int8_t *xs, const int16_t *qref,
                             float *mag, int16_t *spectrum)
 {
     _Alignas(16) int16_t iq[2 * LORA_STORAGE_N];
+#ifdef LORA_DECHIRP_S3
+    lora_dechirp_s3(iq, xs, qref, DSP_N);
+#else
     for (unsigned n = 0; n < DSP_N; ++n)
         dechirp_q(xs, 0, qref, NULL, n, &iq[2 * n], &iq[2 * n + 1]);
+#endif
 #else
 static unsigned aes3_window(const lora_dsp_t *dsp, const int8_t *xs, unsigned index,
                             const float *ref, const float *rot, float *mag, int16_t *spectrum)
@@ -307,10 +315,24 @@ static unsigned aes3_window(const lora_dsp_t *dsp, const int8_t *xs, unsigned in
 
 void lora_chip_fft_bins(const lora_dsp_t *dsp, const int8_t *xs, int16_t *bins)
 {
+#ifdef LORA_DECHIRP_S3
+    lora_dechirp_s3(bins, xs, dsp->q_down, DSP_N);
+#else
     for (unsigned n = 0; n < DSP_N; ++n)
         dechirp_q(xs, 0, dsp->q_down, NULL, n, &bins[2u * n], &bins[2u * n + 1u]);
+#endif
     lora_fft128_aes3(bins, DSP_N, dsp->aes_tw);
 }
+
+#ifdef LORA_DECHIRP_S3
+extern void lora_dechirp_archive_s3(int16_t *, const unsigned *, const int16_t *, unsigned);
+
+void lora_chip_fft_archive(const lora_dsp_t *dsp, const unsigned *src, int16_t *bins)
+{
+    lora_dechirp_archive_s3(bins, src, dsp->q_down, DSP_N);
+    lora_fft128_aes3(bins, DSP_N, dsp->aes_tw);
+}
+#endif
 
 #if !LORA_RX_Q15
 unsigned lora_chip_spectrum_q15(const lora_dsp_t *dsp, const int8_t *xs, unsigned index,
@@ -850,16 +872,17 @@ void lora_select(float *buf, unsigned lo, unsigned hi, unsigned k)
 
 float lora_median_power(const float *mag, unsigned count)
 {
-    /* The two middle ranks by quickselect instead of the full sort: the
-     * detector window was median-dominated, and a cheaper window is what
-     * lets the pump sit in the capture's poll loop without missing its
-     * switch deadline. Same values as the sort, deterministic compares. */
+    /* Quickselect partitions the window at the lower middle rank.
+     * The upper middle rank is the minimum of the right partition. */
     float buf[LORA_STORAGE_N];
     memcpy(buf, mag, count * sizeof(*buf));
     const unsigned mid = count / 2;
     lora_select(buf, 0, count - 1, mid - 1);
-    lora_select(buf, mid, count - 1, mid);
-    return 0.5f * (buf[mid - 1] + buf[mid]);
+    float upper = buf[mid];
+    for (unsigned i = mid + 1; i < count; ++i)
+        if (buf[i] < upper)
+            upper = buf[i];
+    return 0.5f * (buf[mid - 1] + upper);
 }
 
 /*
