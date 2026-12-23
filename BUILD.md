@@ -37,3 +37,13 @@ for board in s3 c3 esp8266; do
 done
 meshcore/tools/images.sh verify build/images
 ```
+
+### ESP32-S3 first boot
+
+Check each packaged role on a dedicated S3 with 2 MiB quad PSRAM. A full erase destroys the identity and settings. Start each test with erased flash and install the matching merged image at 0x0. Run the following command with the role name and USB port, then reset the board and run it again.
+
+```sh
+.venv/bin/python tests/s3_role_boot.py companion /dev/ttyACM0
+```
+
+Use `repeater` or `kiss` for the other roles. The probe allows 15 seconds for storage initialization and checks the application protocol. USB enumeration alone cannot confirm that AIR14 initialized.

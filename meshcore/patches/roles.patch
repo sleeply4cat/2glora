@@ -578,3 +578,32 @@
      strcpy(reply, "OK");
      return true;
    }
+--- a/src/helpers/StaticPoolPacketManager.cpp
++++ b/src/helpers/StaticPoolPacketManager.cpp
+@@ -1 +1,9 @@
++#ifdef ESP_PLATFORM
++#include "sdkconfig.h"
++#endif
++#ifdef CONFIG_IDF_TARGET_ESP32S3
++#include "esp_err.h"
++#include "esp_heap_caps.h"
++#include <new>
++#endif
+ #include "StaticPoolPacketManager.h"
+@@ -71,6 +79,15 @@
+ StaticPoolPacketManager::StaticPoolPacketManager(int pool_size): unused(pool_size), send_queue(pool_size), rx_queue(pool_size) {
+-  // load up our unusued Packet pool
++#ifdef CONFIG_IDF_TARGET_ESP32S3
++  // Packets live for the entire application. Reserve internal SRAM for RX.
++  auto *pool = static_cast<unsigned char *>(heap_caps_malloc(
++      sizeof(mesh::Packet) * pool_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++  ESP_ERROR_CHECK(pool ? ESP_OK : ESP_ERR_NO_MEM);
++  for (int i = 0; i < pool_size; i++) {
++    unused.add(new (pool + i * sizeof(mesh::Packet)) mesh::Packet(), 0, 0);
++  }
++#else
+   for (int i = 0; i < pool_size; i++) {
+     unused.add(new mesh::Packet(), 0, 0);
+   }
++#endif
+ }

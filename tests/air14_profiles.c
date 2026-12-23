@@ -1,7 +1,34 @@
 #include <assert.h>
 #include <stdio.h>
 #include "lora_enc.h"
+#include <stdlib.h>
+
+/* Fail each init allocation in turn, including partially built row tables. */
+static unsigned attempt, fail_at, live;
+static void *test_alloc(size_t count, size_t bytes, int clear)
+{
+    if (++attempt == fail_at)
+        return NULL;
+    void *p = clear ? calloc(count, bytes) : malloc(bytes);
+    assert(p);
+    live++;
+    return p;
+}
+static void test_free(void *p)
+{
+    if (p) {
+        assert(live);
+        live--;
+        free(p);
+    }
+}
+#define malloc(n) test_alloc(1, (n), 0)
+#define calloc(n, k) test_alloc((n), (k), 1)
+#define free(p) test_free(p)
 #include "air14.c"
+#undef free
+#undef calloc
+#undef malloc
 /* This unit test supplies decoded symbols directly and never starts acquisition. */
 void air14_residual_fft(const unsigned *src, int8_t *sample, int16_t *fft, int16_t *bins)
 {
@@ -139,8 +166,27 @@ static void check_short_codes(void)
 
 int main(void)
 {
-    air14_init();
-    assert(air14_ready());
+    for (fail_at = 1; ; fail_at++) {
+        attempt = 0;
+        air14_init();
+        if (air14_ready()) {
+            assert(attempt < fail_at);
+            break;
+        }
+        assert(attempt >= fail_at && !live);
+    }
+    assert(counts[0] <= 5 && counts[1] <= 15 && counts[2] <= 35 && counts[3] == 56);
+    /* A coherent capture may overwrite every byte of SF8's upper vectors. */
+    air14_reset(8, 203125);
+    pair saved[512];
+    memcpy(saved, q->w.chirp, sizeof saved);
+    air14_reset(7, 203125);
+    air14_start_coherent();
+    memset(vectors.sf7.re, 0xa5, sizeof vectors.sf7.re);
+    memset(vectors.sf7.im, 0x5a, sizeof vectors.sf7.im);
+    memset(&vectors.sf7.sic, 0xff, sizeof vectors.sf7.sic);
+    air14_reset(8, 203125);
+    assert(!memcmp(saved, q->w.chirp, sizeof saved));
     unsigned total = 0;
     unsigned bands[] = {62500, 125000, 203125};
     for (unsigned band = 0; band < 3; band++)

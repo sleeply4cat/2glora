@@ -61,9 +61,10 @@ list(TRANSFORM source_files APPEND ".cpp")
 list(APPEND source_files "${overlay}/src/Dispatcher.cpp" "${overlay}/src/Packet.cpp")
 set(helper_files AdvertDataHelpers BaseChatMesh ClientACL CommonGpsPrefs
     ConfigSerializer DynamicConfigSerializer IdentityStore RegionMap
-    StaticPoolPacketManager TransportKeyStore TxtDataHelpers)
+    TransportKeyStore TxtDataHelpers)
 list(TRANSFORM helper_files PREPEND "${helpers}/")
 list(TRANSFORM helper_files APPEND ".cpp")
+list(APPEND helper_files "${overlay}/src/helpers/StaticPoolPacketManager.cpp")
 set(ed "${CMAKE_CURRENT_LIST_DIR}/../deps/Crypto")
 set(crypto "${mc}/lib/ed25519/fe.c" "${mc}/lib/ed25519/ge.c" "${mc}/lib/ed25519/key_exchange.c"
     "${mc}/lib/ed25519/keypair.c" "${mc}/lib/ed25519/sc.c" "${mc}/lib/ed25519/sha512.c"

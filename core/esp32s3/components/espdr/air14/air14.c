@@ -26,7 +26,10 @@ static unsigned coherent_profile, narrow_profile;
 #define POOL_ROWS ((ARENA_BYTES - 4u * history - (coherent_profile ? SEARCH_BYTES : 0)) / (4u * chips))
 static uint16_t rev[512];
 static uint8_t whitening[256], codes[4][16];
-static uint8_t basis_store[4][56][16], other[56][4];
+/* CR 4/5 through 4/7 have at most C(m,4) bases. The extended
+ * Hamming code has 56 independent four-column subsets. */
+static const unsigned basis_offset[] = {0, 5, 5 + 15, 5 + 15 + 35};
+static uint8_t basis_store[5 + 15 + 35 + 56][16], other[56][4];
 static uint8_t (*bases)[16];
 static unsigned counts[4];
 static unsigned nbases;
@@ -38,7 +41,7 @@ static void set_code(unsigned m)
     if (width == m)
         return;
     width = m;
-    bases = basis_store[m - 5];
+    bases = basis_store + basis_offset[m - 5];
     nbases = counts[m - 5];
 }
 static void prepare_code(unsigned m)
@@ -82,6 +85,32 @@ static void prepare_code(unsigned m)
 typedef struct {
     float r, i;
 } pair;
+/* A symbol reference remains live through subtraction only. After the
+ * last symbol the residual FFT takes ownership of the same internal RAM. */
+typedef union {
+    pair wave[256];
+    struct {
+        int16_t fft[256], bins[256];
+        int8_t iq[256];
+        float power[128];
+    } scan;
+} sic_scratch;
+
+/* The coherent detector and SIC run only at SF7. Their aligned scratch
+ * fits in the 6 KiB that the three 512-point vectors need only at SF8.
+ * configure() selects the layout before any search or decoding starts. */
+static union {
+    struct {
+        pair rot[512], tw[512], chirp[512];
+    } full;
+    struct {
+        pair rot[256], tw[256], chirp[256];
+        int8_t re[2048], im[2048];
+        sic_scratch sic;
+    } sf7;
+} vectors __attribute__((aligned(16)));
+_Static_assert(sizeof vectors.sf7 <= sizeof vectors.full, "SF7 scratch exceeds SF8 storage");
+
 typedef struct {
     float cost;
     uint8_t d[524];
@@ -95,9 +124,9 @@ typedef struct {
         pair a[512];
         int16_t packed[2048];
     };
-    pair rot[512], tw[512], chirp[512];
-    float (*score)[256];
-    float (*by_bits)[256];
+    pair *rot, *tw, *chirp;
+    float *score[8];
+    float *by_bits[8];
     path picked;
     float diff[60];
     word best;
@@ -551,11 +580,17 @@ void air14_init(void)
     if (!q)
         goto failed;
     archive_stats[1] = sizeof *q;
-    q->w.score = heap_caps_malloc(8 * sizeof *q->w.score, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    q->w.by_bits = heap_caps_malloc(8 * sizeof *q->w.by_bits, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!q->w.score || !q->w.by_bits)
-        goto failed;
-    archive_stats[2] = 8 * (sizeof *q->w.score + sizeof *q->w.by_bits);
+    /* Keep both hot tables in internal SRAM. The role heap is split into
+     * regions smaller than 8 KiB after startup. Each independent row
+     * needs only 1 KiB. Zeroed pointers make partial teardown safe. */
+    const unsigned row_bytes = 256 * sizeof(float);
+    for (unsigned i = 0; i < 8; i++) {
+        q->w.score[i] = heap_caps_malloc(row_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        q->w.by_bits[i] = heap_caps_malloc(row_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!q->w.score[i] || !q->w.by_bits[i])
+            goto failed;
+    }
+    archive_stats[2] = 16 * row_bytes;
     q->fft = heap_caps_malloc(8 * sizeof *q->fft, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     headers = heap_caps_malloc(1020 * 8, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     q->reference =
@@ -587,8 +622,10 @@ failed:
         free(q->delivered);
         free(q->reference);
         free(q->fft);
-        free(q->w.score);
-        free(q->w.by_bits);
+        for (unsigned i = 0; i < 8; i++) {
+            free(q->w.score[i]);
+            free(q->w.by_bits[i]);
+        }
     }
     free(q);
     free(headers);
@@ -625,6 +662,9 @@ static void configure(unsigned bits)
         rev[i] = v;
     }
     workspace *w = &q->w;
+    w->rot = sf == 7 ? vectors.sf7.rot : vectors.full.rot;
+    w->tw = sf == 7 ? vectors.sf7.tw : vectors.full.tw;
+    w->chirp = sf == 7 ? vectors.sf7.chirp : vectors.full.chirp;
     for (unsigned i = 0; i < N; i++) {
         w->tw[i] = phase(-(float)i / N);
         w->chirp[i] = phase((float)i * i / (4.f * N) - i * .25f);

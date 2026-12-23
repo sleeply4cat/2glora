@@ -22,16 +22,6 @@ typedef struct {
 } residual;
 _Static_assert(sizeof(residual) + sizeof(coherent) + 31 <= SEARCH_BYTES, "SIC workspace exceeds reservation");
 static residual *sc;
-/* A symbol reference remains live through subtraction only. After the
- * last symbol the residual FFT takes ownership of the same internal RAM. */
-static union {
-    pair wave[256];
-    struct {
-        int16_t fft[256], bins[256];
-        int8_t iq[256];
-        float power[128];
-    } scan;
-} local_sic __attribute__((aligned(16)));
 static void stream_reset(void)
 {
     memset(sic_stats, 0, sizeof sic_stats);
@@ -43,7 +33,7 @@ static void stream_reset(void)
     memcpy(sc->scan.ref, co->ref, sizeof co->ref);
     memcpy(sc->scan.dechirp, co->dechirp, sizeof co->dechirp);
     sc->scan.residual_search = 1;
-    bind_search(&sc->scan, sc->bins, sc->norm, local_sic.scan.power, (int8_t *)sc->re, (int8_t *)sc->im, cc_x,
+    bind_search(&sc->scan, sc->bins, sc->norm, vectors.sf7.sic.scan.power, (int8_t *)sc->re, (int8_t *)sc->im, cc_x,
                 sc->counters);
     sic_stats[11] = sizeof *sc;
 }
@@ -138,14 +128,14 @@ static void sic_ref(unsigned sym, int down)
         pair u = (sc->stage == 2 ? sc->aligned : co->dechirp)[(i + 2 * sym) & 255];
         if (!down)
             u.i = -u.i;
-        local_sic.wave[i] = mul(u, sc->osc[i]);
+        vectors.sf7.sic.wave[i] = mul(u, sc->osc[i]);
     }
 }
 static pair sic_fit(const int8_t *x, unsigned n, unsigned stride)
 {
     pair z = {0, 0};
     for (unsigned i = 0; i < n; i += stride) {
-        pair w = local_sic.wave[i];
+        pair w = vectors.sf7.sic.wave[i];
         float r = x[2 * i], im = x[2 * i + 1];
         z.r += r * w.r + im * w.i;
         z.i += im * w.r - r * w.i;
@@ -156,7 +146,7 @@ static void sic_remove(int8_t *x, unsigned n)
 {
     pair a = sic_fit(x, n, 1);
     for (unsigned i = 0; i < n; i++) {
-        pair w = mul(a, local_sic.wave[i]);
+        pair w = mul(a, vectors.sf7.sic.wave[i]);
         x[2 * i] = sic_round(x[2 * i] - w.r);
         x[2 * i + 1] = sic_round(x[2 * i + 1] - w.i);
     }
@@ -270,7 +260,7 @@ static int stream_work(void)
             sc->scan.next = sample_chip(sc->low);
             sc->scan.count = sc->scan.last = sc->scan.busy = 0;
             sc->scan.next_value = sc->scan.value = 0;
-            memset(local_sic.scan.power, 0, sizeof local_sic.scan.power);
+            memset(vectors.sf7.sic.scan.power, 0, sizeof vectors.sf7.sic.scan.power);
             sc->stage = 3;
             sic_stats[1]++;
         }
@@ -279,8 +269,8 @@ static int stream_work(void)
     if (sc->stage == 3) {
         unsigned at = sc->scan_at;
         unsigned idx = sample_index(at) / 2;
-        air14_residual_fft(archive + idx, local_sic.scan.iq, local_sic.scan.fft, local_sic.scan.bins);
-        search_bins(&sc->scan, sample_chip(at), local_sic.scan.bins);
+        air14_residual_fft(archive + idx, vectors.sf7.sic.scan.iq, vectors.sf7.sic.scan.fft, vectors.sf7.sic.scan.bins);
+        search_bins(&sc->scan, sample_chip(at), vectors.sf7.sic.scan.bins);
         sc->scan_at += 256;
         if ((int)(sc->limit - sc->scan_at) < 256)
             sc->stage = 4;

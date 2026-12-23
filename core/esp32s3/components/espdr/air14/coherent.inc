@@ -43,8 +43,6 @@ static void residual_offer(unsigned, float, float, float, unsigned, unsigned, fl
 
 /* Aligned 512-byte vectors. The largest unsigned magnitude is
  * 512 * 128 * 128 = 8388608, so the low word of ACCX is sufficient. */
-static int8_t cc_re[2048] __attribute__((aligned(16)));
-static int8_t cc_im[2048] __attribute__((aligned(16)));
 /* A step owns this scratch until it returns. The SIC alignment pass
  * needs ten more complex samples than the 512-byte dot product. */
 static int8_t cc_x[544] __attribute__((aligned(16)));
@@ -72,12 +70,12 @@ static void cc_test_dot(void)
 {
     int xy = 0, xx = 0;
     for (int i = 0; i < 512; i++) {
-        cc_re[i] = (int8_t)(i * 37 + 13);
+        vectors.sf7.re[i] = (int8_t)(i * 37 + 13);
         cc_x[i] = (int8_t)(i * 11 + 99);
-        xy += cc_re[i] * cc_x[i];
+        xy += vectors.sf7.re[i] * cc_x[i];
         xx += cc_x[i] * cc_x[i];
     }
-    if (cc_dot512(cc_x, cc_re) != xy || cc_dot512(cc_x, cc_x) != xx)
+    if (cc_dot512(cc_x, vectors.sf7.re) != xy || cc_dot512(cc_x, cc_x) != xx)
         abort();
 }
 
@@ -106,6 +104,8 @@ void air14_start_coherent(void)
 {
     if (!air14_ready())
         return;
+    if (sf != 7)
+        abort();
     coherent_profile = 1;
     /* Reserve the top 64 KiB of the existing PSRAM arena only in this profile. */
     if (history > NORMAL_HISTORY)
@@ -114,7 +114,7 @@ void air14_start_coherent(void)
     archive_stats[3] = history * 4;
     co = (coherent *)(((uintptr_t)archive + ARENA_BYTES - SEARCH_BYTES + 15u) & ~(uintptr_t)15u);
     memset(co, 0, sizeof *co);
-    bind_search(co, cc_ring, cc_norm, cc_power, cc_re, cc_im, cc_x, cs);
+    bind_search(co, cc_ring, cc_norm, cc_power, vectors.sf7.re, vectors.sf7.im, cc_x, cs);
     cc_test_dot();
     memset(cc_power, 0, sizeof cc_power);
 
