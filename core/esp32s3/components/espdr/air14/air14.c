@@ -756,7 +756,10 @@ static int delivered14(const job *a)
     for (unsigned i = 0; i < 32; i++) {
         const job *d = &q->done[i];
         int32_t dt = (int32_t)((a->at + a->shift) - (d->at + d->shift));
-        if (d->rows && d->bytes == a->bytes && (coherent_profile ? (dt >= -32 && dt <= 32) : (dt >= -8 && dt <= 8)) &&
+        // The coherent residual can lock on a quarter-symbol alias plus
+        // fractional timing error. Require the same bytes within half a symbol.
+        int32_t window = coherent_profile ? (int32_t)chips / 2 : 8;
+        if (d->rows && d->bytes == a->bytes && dt >= -window && dt <= window &&
             !memcmp(q->scratch, q->delivered[i], a->bytes))
             return 1;
     }
@@ -1295,7 +1298,9 @@ static float header_carrier(float f, unsigned pass)
 }
 static int direct_first_pass(const job *a)
 {
-    return a->bytes && (a->bytes >= 64 || (history > NORMAL_HISTORY && !coherent_profile) ||
+    /* Even short SF7 packets can drift by a chip at high CR. Use the
+     * chronological phase tracker for every clear coherent header. */
+    return a->bytes && (coherent_profile || a->bytes >= 64 || history > NORMAL_HISTORY ||
                         (narrow_profile && sf == 8)) && a->clear && !a->trial;
 }
 

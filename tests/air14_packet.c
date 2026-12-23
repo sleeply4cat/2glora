@@ -23,15 +23,16 @@ static void collect(const lora_result *f, unsigned slot)
     received++;
 }
 
-static void replay(unsigned cr, unsigned repeats, int overrun)
+static void replay(unsigned cr, unsigned repeats, int overrun, float drift)
 {
     lora_synth_cfg cfg = {.preamble = 32, .sync_word = 0x34, .cr = cr, .has_crc = 1,
-                          .pad = 3072, .snr_db = -120};
+                          .pad = 3072, .drift = drift, .snr_db = -120};
     unsigned n = lora_synth_frame(payload, length, &cfg, 1, samples, sizeof(samples) / 2);
     assert(n && n + 12288 < sizeof(samples) / 2);
     memset(samples + n * 2, 0, 24576);
     received = 0;
     lora_demod_begin_split();
+    assert(!air14_coherent_detections());
     if (overrun) air14_overrun();
     unsigned seq = 0;
     for (unsigned frame = 0; frame < repeats; frame++) {
@@ -51,6 +52,7 @@ static void replay(unsigned cr, unsigned repeats, int overrun)
             assert(!air14_ready() && !handed_off && !received && !lora_demod_count());
         } else {
             assert(handed_off && received == frame + 1);
+            assert(air14_coherent_detections() >= received);
             uint32_t v;
             assert(air14_stat(900, &v) && v == frame + 1);
             assert(air14_stat(901, &v) && v == frame + 1);
@@ -98,11 +100,16 @@ int main(void)
     const unsigned sizes[] = {6,17,24,32,33,48,64,96,128,160,192,224,255};
     for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
         length = sizes[i];
-        for (unsigned cr = 1; cr <= 4; cr++) replay(cr, (length == 17 || length == 96) ? 2 : 1, 0);
+        for (unsigned cr = 1; cr <= 4; cr++) replay(cr, (length == 17 || length == 96) ? 2 : 1, 0, 0);
+    }
+    // Short CR 4/8 frames cross a bin boundary before byte 64.
+    for (length = 47; length <= 65; length++) {
+        replay(4, 1, 0, -42e-6f);
+        replay(4, 1, 0, 42e-6f);
     }
     length = 96;
-    replay(1, 1, 1);
-    replay(1, 1, 0);
+    replay(1, 1, 1, 0);
+    replay(1, 1, 0, 0);
     lora_demod_set_record_hook(NULL);
     assert(lora_demod_selftest(4) == 4);
     puts("AIR14 handoff, repeats, archive overrun and capture restart OK");

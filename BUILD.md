@@ -47,3 +47,17 @@ Check each packaged role on a dedicated S3 with 2 MiB quad PSRAM. A full erase d
 ```
 
 Use `repeater` or `kiss` for the other roles. The probe allows 15 seconds for storage initialization and checks the application protocol. USB enumeration alone cannot confirm that AIR14 initialized.
+
+### ESP32-S3 radio exchange
+
+Connect a second S3 running the packaged KISS image. After the first-boot check, test the role on the first board against the second one. Use dedicated bench boards. The commands set the radio profile on both boards and leave them at 2447 MHz, 125 kHz, SF7, CR 4/5 after a successful run. Companion saves radio settings. Start with an empty contact list.
+
+```sh
+.venv/bin/python tests/s3_exchange.py companion /dev/ttyACM0 /dev/ttyACM1 47 123 173
+.venv/bin/python tests/s3_exchange.py kiss /dev/ttyACM0 /dev/ttyACM1 47 161 255
+.venv/bin/python tests/s3_exchange.py repeater /dev/ttyACM0 /dev/ttyACM1 47 161 250
+```
+
+Each command exercises all 36 SF/BW/CR combinations at a common nominal frequency. KISS checks the entire PHY payload and metadata in both directions. Companion checks the USB raw log, received payload and outbound data. Its 176-byte USB frame leaves room for a 173-byte radio packet in the raw log. Repeater checks a tagged Discovery response and direct forwarding with one hop removed. The 250-byte direct packet uses 64 bytes of path and 184 bytes of payload.
+
+For a controlled test with the C3 raw console as the second device, append `--c3-test-hz HZ` with the chosen fixed test frequency in Hz. This option does not use received packets to change any setting. Keep compensated tests separate from ordinary release results. The test requests nominal power 18 on KISS and 7 on the C3 console. It returns the console to 2447 MHz, 125 kHz, SF7, CR 4/5 on exit.

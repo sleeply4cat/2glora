@@ -38,7 +38,12 @@ if(NOT EXISTS "${mc}/src/Mesh.cpp")
 endif()
 set(overlay "${CMAKE_CURRENT_BINARY_DIR}/meshcore")
 set(prepare "${CMAKE_CURRENT_LIST_DIR}/../tools/prepare_roles.py")
-execute_process(COMMAND python3 "${prepare}" "${mc}" "${overlay}" COMMAND_ERROR_IS_FATAL ANY)
+if(IDF_TARGET STREQUAL "esp32s3")
+    set(schedule_arg --s3)
+    set(schedule_headers "${overlay}/src")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../patches/s3_schedule.patch")
+endif()
+execute_process(COMMAND python3 "${prepare}" "${mc}" "${overlay}" ${schedule_arg} COMMAND_ERROR_IS_FATAL ANY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${prepare}" "${CMAKE_CURRENT_LIST_DIR}/../patches/roles.patch")
 set(core "${mc}/src")
 set(helpers "${core}/helpers")
@@ -76,7 +81,7 @@ idf_component_register(
     SRCS "roles.cpp" "../variants/2glora_s3/target.cpp"
          "../platform/compat.cpp" "${role_source}" "${overlay}/src/helpers/CommonCLI.cpp"
          "${overlay}/src/helpers/CommonRadioPrefs.cpp" ${role_extra} ${source_files} ${helper_files} ${crypto}
-    PRIV_INCLUDE_DIRS "${overlay}" "../variants/2glora_s3" "../compat" "../platform" "${role}" "${core}" "${helpers}" "${mc}/lib/ed25519" "${ed}"
+    PRIV_INCLUDE_DIRS ${schedule_headers} "${overlay}" "../variants/2glora_s3" "../compat" "../platform" "${role}" "${core}" "${helpers}" "${mc}/lib/ed25519" "${ed}"
     PRIV_REQUIRES ${radio_deps} esp_timer esp_driver_usb_serial_jtag esp_driver_tsens spiffs mbedtls bootloader_support
 )
 target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP32 MC_COMPANION=${is_companion}

@@ -27,17 +27,12 @@ static void *role_storage(size_t bytes)
 }
 #endif
 
-static int64_t check_at;
 static bool interrupted;
+#ifdef CONFIG_IDF_TARGET_ESP32C3
+static int64_t check_at;
 static bool poll_capture()
 {
-#ifndef CONFIG_IDF_TARGET_ESP32C3
-    // Keep other synchronized packets alive through the first callback.
-    // Always return to the scheduler on a full queue or at the existing deadline.
-    if (radio_driver.hasPacket() && (radio_driver.queueFull() || !glora_busy())) return true;
-#else
     if (radio_driver.hasPacket()) return true;
-#endif
     const auto now = esp_timer_get_time();
     if (now < check_at) return false;
     if (!glora_busy()) return true;
@@ -45,6 +40,33 @@ static bool poll_capture()
     interrupted = true;
     return true;
 }
+#else
+static MyMesh *running_mesh;
+static int64_t check_at, stop_by;
+static bool poll_capture()
+{
+    // A new capture clears all FFT history. Polling the scheduler must
+    // not end reception while a preamble is still accumulating.
+    const auto now = esp_timer_get_time();
+    if (radio_driver.hasPacket()) {
+        if (radio_driver.queueFull() || !glora_busy()) return true;
+        if (!stop_by) stop_by = now + 3000000;
+    }
+    if (!stop_by) {
+        if (now < check_at) return false;
+        check_at = now + 24000;
+        if (!glora_busy()) radio_driver.sampleChannel();
+        if (!Serial.available() && !running_mesh->hasPendingWork()) return false;
+        // Bound delivery latency from the first outstanding event, not
+        // from capture start. A maximum SF8/62.5 frame lasts 2.32 s.
+        stop_by = now + 3000000;
+    }
+    if (!glora_busy()) return true;
+    if (now < stop_by) return false;
+    interrupted = true;
+    return true;
+}
+#endif
 
 static void accept(const uint8_t *payload, unsigned length, const glora_signal *signal)
 {
@@ -124,6 +146,9 @@ extern "C" void app_main()
     if (!begin_repeater(mesh, SPIFFS)) return;
 #endif
 
+#ifndef CONFIG_IDF_TARGET_ESP32C3
+    running_mesh = &mesh;
+#endif
     for (;;) {
 #if MC_COMPANION
         interface.loop();
@@ -133,6 +158,9 @@ extern "C" void app_main()
         mesh.loop();
         // If TX just completed, acknowledge it before blocking in another capture.
         if (radio_driver.isSendComplete()) mesh.loop();
+#ifndef CONFIG_IDF_TARGET_ESP32C3
+        stop_by = 0;
+#endif
         check_at = esp_timer_get_time() + 24000;
         interrupted = false;
         const auto detected = glora_stats()->detected;

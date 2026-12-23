@@ -10,10 +10,10 @@ from functools import partial
 B = Path(os.environ["AIR14_OUT"])
 
 
-def run(rows, noisy):
+def run(rows, noisy, tx=False):
     raw = "".join(" ".join(map(str, r)) + "\n" for r in rows)
     result = subprocess.run(
-        [B / ("rx-" + str(rows[0][0]))] + (["noise"] if noisy else []),
+        [B / ("rx-" + str(rows[0][0]))] + (["noise"] if noisy else ["tx-segments"] if tx else []),
         input=raw,
         text=True,
         stdout=subprocess.PIPE,
@@ -40,23 +40,39 @@ if __name__ == "__main__":
         raise ValueError("Expected distinct preamble lengths")
     lengths = {
         "holdout": [],
+        "coherent-drift": [],
         "sync-edge": [],
         "sic-residual": [],
         "pilot": [1, 2, 6, 24, 33, 64, 128, 160, 192, 224, 255],
         "full": range(1, 256),
+        "tx-segments": range(1, 256),
         "noisy-lengths": range(1, 256),
         "offsets": range(1, 256),
         "noise": [1, 24, 33, 64, 96, 160, 224, 255],
         "edge": [1, 6, 24, 48, 96, 160, 255],
     }[mode]
+    if mode == "coherent-drift" and 32 in preambles:
+        # Independent carrier and sampling errors across the old 64-byte
+        # boundary. Keep the seed fixed to reproduce the 66-byte SIC case.
+        drift = random.Random(7683421)
+        rows = [(7, bw, cr, 32, n, drift.randrange(1, 1 << 31),
+                 drift.uniform(-.04, .04), ppm)
+                for n, cr, bw, ppm in product(range(1, 256), range(1, 5),
+                                              [62500, 125000, 203125], [-42, 42])]
+        jobs.extend(rows[i:i + 12] for i in range(0, len(rows), 12))
     for sf, b, cr, pr in product(
         [6, 7, 8], [62500, 125000, 203125], range(1, 5), preambles
     ):
+        if mode == "tx-segments" and pr != 32:
+            continue
         rows = []
         if mode == "sic-residual" and (sf, b, cr, pr) == (7, 203125, 4, 32):
             # A fractional start used to leave enough energy for a
             # second CRC-valid but corrupted delivery after subtraction.
             rows.append((sf, b, cr, pr, 128, 762171205, 0, 0))
+        if mode == "sic-residual" and (sf, b, cr, pr) == (7, 62500, 2, 32):
+            # Residual quarter-symbol alias at a 33-chip offset.
+            rows.append((sf, b, cr, pr, 231, 3772316678, .16485511851994483, -3.538726349782058))
         if mode == "sync-edge" and sf == 6 and b == 62500:
             # Keep exact noise, timing and payload for the five narrow
             # sync failures. Each row is CR index, preamble, length,
@@ -131,7 +147,7 @@ if __name__ == "__main__":
         raise ValueError("No matching test cases")
     with ThreadPoolExecutor(10) as pool:
         failures = total = 0
-        process = partial(run, noisy=mode in ("noise", "holdout", "noisy-lengths", "sync-edge"))
+        process = partial(run, tx=mode == "tx-segments", noisy=mode in ("noise", "holdout", "noisy-lengths", "sync-edge"))
         for out in pool.map(process, jobs):
             print(out, end="", flush=True)
             for line in out.splitlines():

@@ -214,9 +214,11 @@ static int stream_work(void)
         return 1;
     }
     if (sc->stage == 1) {
-        unsigned row = sc->index * sc->active.rows / 8;
-        sic_ref(sc->syms[row], 0);
-        sic_transfer(sc->origin + 9280 + row * 256 - 5, 266, 0);
+        /* Anchor subtraction to the repeated upchirps. At high clock skew
+         * the payload midpoint can be several chips from the preamble. */
+        unsigned row = 2 + sc->index * 4;
+        sic_ref(0, 0);
+        sic_transfer(sc->origin + row * 256 - 5, 266, 0);
         for (int d = 0; d < 11; d++)
             sc->score[d] += powc(sic_fit(cc_x + 2 * d, 256, 2));
         if (++sc->index == 8) {

@@ -265,16 +265,23 @@ void GloraRadio::endCapture(bool ok, bool interrupted, bool activity)
     if (!busy && !detected && !queued && threshold && c3_level(true) != -128)
         interference = c3_level(false) - c3_level(true) > int(threshold);
 #else
+    if (!busy && !detected) sampleChannel();
+#endif
+}
+
+#ifndef CONFIG_IDF_TARGET_ESP32C3
+void GloraRadio::sampleChannel()
+{
     const auto agc = s3_radio_agc();
     current_power = relativePower(agc.power, agc.scale);
     if (agc.gain != noise.gain) {
         noise.select(agc.gain);
         return;  // The last window may straddle the AGC step.
     }
-    if (busy || detected || queued) return;
+    if (queued) return;
     interference = noise.sample(current_power, threshold, profile.bandwidth, rx_power::mean);
-#endif
 }
+#endif
 
 bool GloraRadio::isReceiving()
 {

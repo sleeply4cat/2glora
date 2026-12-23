@@ -22,9 +22,11 @@ def check_revision(source):
         raise SystemExit(f"Expected clean MeshCore {revision}. See meshcore/tools/bootstrap.sh")
 
 
-def prepare(source, output, esp8266, sources=()):
+def prepare(source, output, esp8266, sources=(), *, s3=False):
     check_revision(source)
     patches = [PORT / "patches/roles.patch"]
+    if s3:
+        patches.append(PORT / "patches/s3_schedule.patch")
     if esp8266:
         patches.append(PORT / "patches/esp8266.patch")
     with tempfile.TemporaryDirectory() as tmp:
@@ -64,7 +66,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--esp8266", action="store_true")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--esp8266", action="store_true")
+    target.add_argument("--s3", action="store_true")
     parser.add_argument("--sources", nargs="+", default=[])
     args = parser.parse_args()
-    prepare(args.source, args.output, args.esp8266, args.sources)
+    prepare(args.source, args.output, args.esp8266, args.sources, s3=args.s3)

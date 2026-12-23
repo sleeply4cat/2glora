@@ -22,9 +22,10 @@ cc -O2 -ffp-contract=off -Icore/lora -I"$air" -I"$air/../protocol" \
 "$tmp/packet"
 
 up=meshcore/upstream
-for board in s3 esp8266; do
+for board in s3 c3 esp8266; do
     args=()
-    if [[ $board == esp8266 ]]; then args+=(--esp8266); fi
+    if [[ $board == s3 ]]; then args=(--s3); fi
+    if [[ $board == esp8266 ]]; then args=(--esp8266); fi
     python3 meshcore/tools/prepare_roles.py "$up" "$tmp/$board/roles" "${args[@]}"
     python3 meshcore/kiss/prepare.py "$tmp/$board/kiss" "${args[@]}"
 done

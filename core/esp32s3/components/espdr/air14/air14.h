@@ -9,6 +9,7 @@ int air14_ready(void);
 int air14_busy(void);
 /* Called only from the synchronous packet callback. */
 unsigned air14_packet_power(void);
+unsigned air14_coherent_detections(void);
 int air14_stat(unsigned index, uint32_t *value);
 
 /* The producer appends 64 chips at a time, in two adjacent CS8 phases.

@@ -57,6 +57,7 @@ public:
     bool setTxPower(int dbm) override { return savePbus(tx_power::code(dbm)); }
     bool savePbus(unsigned setting);
     bool setPbus(unsigned setting);
+    void sampleChannel();
     unsigned getPbus() const { return profile.power; }
 #endif
     unsigned getTxStatus() const { return tx_status; }

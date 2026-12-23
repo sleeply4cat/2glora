@@ -17,12 +17,12 @@ if src.count(entry) != 1:
     raise RuntimeError("Cannot instrument the decoder")
 Path(sys.argv[2]).write_text(src.replace(entry, entry + "\n    if (dm.write_abs < 24000u) return 0;"))
 PY
-gcc -O2 -ffp-contract=off -std=gnu11 -Wall -I"$l" -I"$a" -I"$a/../protocol" \
+gcc -O2 -ffp-contract=off -std=gnu11 -Wall -I"$l" -I"$a" -I"$a/../protocol" -I"$a/../packet" \
     -DLORA_STREAM_CONJ=1 -DLORA_FFT_AES3=1 -DESPDR_STANDARD_PHY=1 \
     -DLORA_RX_SPLIT=1 -DLORA_RX_CFO_BRANCH=1 -DLORA_RX_PRECISION=1 \
     -DLORA_RX_Q15=1 -DLORA_FFT_FIXED=2 -DLORA_SF=8 -DLORA_SPECTRAL_RX=1 \
     -DLORA_DEM_RING_CHIPS=16384u -DLORA_DEM_RING_RAM_BYTES=65536u -DLORA_WIDE_INPUT_DIV3=1 \
-    tests/air14_matrix.c "$tmp/delayed.c" "$l"/lora_{dsp,phy,enc,agc}.c "$a/air14.c" \
+    tests/air14_matrix.c "$tmp/delayed.c" "$l"/lora_{dsp,phy,enc,agc}.c "$a/air14.c" "$a/../packet/iq_frame.c" \
     -lm -o "$tmp/rx-8"
 for pre in 4 8 32; do
     for cr in 1 2 3 4; do

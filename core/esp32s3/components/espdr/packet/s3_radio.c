@@ -98,7 +98,9 @@ unsigned glora_poll(unsigned window_ms)
     capture_set_application_poll(window_ms ? poll_capture : stop_requested);
     const unsigned status = capture_run(0);
     const struct glora_rx_stats now = decoder_stats();
-    totals.detected += now.detected - previous.detected;
+    // The coherent detector records verified synchronizations separately
+    // and resets its counters at the start of each capture.
+    totals.detected += now.detected - previous.detected + air14_coherent_detections();
     totals.decoded += now.decoded - previous.decoded;
     totals.failed += now.failed - previous.failed;
     totals.rejected += now.rejected - previous.rejected;

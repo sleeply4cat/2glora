@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include "usb_frames.h"
 #include "driver/usb_serial_jtag.h"
 
@@ -49,6 +50,10 @@ size_t UsbFrames::checkRecvFrame(uint8_t *dest)
 {
     if (!active || capacity - count < MAX_FRAME_SIZE + 3) return 0;
     return reader.read(dest, [](uint8_t &value) {
-        return usb_serial_jtag_read_bytes(&value, 1, 0) == 1;
+        // The S3 capture poll may have peeked one byte into BoardSerial.
+        const int byte = Serial.read();
+        if (byte < 0) return false;
+        value = static_cast<uint8_t>(byte);
+        return true;
     });
 }

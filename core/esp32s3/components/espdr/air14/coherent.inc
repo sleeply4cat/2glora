@@ -89,6 +89,7 @@ static inline pair cc_read(coherent *co, unsigned j, unsigned k)
 }
 static float cc_power[128];
 static unsigned cs[10];
+unsigned air14_coherent_detections(void) { return cs[3]; }
 static inline float powc(pair v) { return v.r * v.r + v.i * v.i; }
 static inline pair ccadd(pair a, pair b) { return (pair){a.r + b.r, a.i + b.i}; }
 static inline pair ccsub(pair a, pair b) { return (pair){a.r - b.r, a.i - b.i}; }

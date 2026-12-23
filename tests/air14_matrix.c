@@ -7,6 +7,32 @@
 #include "lora_demod.h"
 #include "lora_enc.h"
 #include "air14.h"
+#include "iq_frame.h"
+
+static struct iq_segment segments[1 + 2 * (39 + LORA_MAX_FRAME_SYMBOLS)];
+
+static void save_segment(void *ctx, unsigned index, const struct iq_segment *row)
+{
+    (void)ctx;
+    assert(index < sizeof segments / sizeof segments[0]);
+    segments[index] = *row;
+}
+
+/* Sample the production TX schedule at receiver times. Evaluate the Q48
+ * acceleration directly and use the same eight-bit phase index as the DAC.
+ * The hardware playback banks and analog channel are outside this test. */
+static double tx_phase(unsigned at, unsigned *index, unsigned count)
+{
+    while (*index < count && at >= segments[*index].end)
+        ++*index;
+    assert(*index && *index < count);
+    const struct iq_segment *s = segments + *index;
+    unsigned t = at - s[-1].end;
+    int64_t delta = (int64_t)(int32_t)s->acceleration * t;
+    uint32_t phase = s->phase + t * s->increment + (uint32_t)((delta * ((int64_t)t - 1)) >> 17);
+    return (phase >> 24) / 256.;
+}
+
 
 uint32_t lora_host_cycles, lora_host_cost_window, lora_host_cost_sample;
 uint8_t lora_host_scratch[8192];
@@ -45,7 +71,8 @@ int main(int argc, char **argv)
 {
     const int noisy = (argc == 2 || argc == 3) && !strcmp(argv[1], "noise");
     const int drift = argc == 2 && !strcmp(argv[1], "drift");
-    assert(argc == 1 || noisy || drift);
+    const int tx = argc == 2 && !strcmp(argv[1], "tx-segments");
+    assert(argc == 1 || noisy || drift || tx);
     double gain = 1;
     if (noisy && argc == 3) {
         char *end;
@@ -77,6 +104,13 @@ int main(int argc, char **argv)
         uint8_t syms[LORA_MAX_FRAME_SYMBOLS];
         unsigned ns = lora_frame_symbols_sf(sent, len, cr, 1, sf, syms, sizeof syms);
         assert(ns);
+        unsigned index = 1, segments_count = 0;
+        if (tx) {
+            const struct iq_profile profile = {sf, bw, cr + 4};
+            assert(pre == GLORA_PREAMBLE);
+            segments_count = iq_build_frame(&profile, sent, len, save_segment, NULL);
+            assert(segments_count && segments[0].end == IQ_LEAD);
+        }
         int n = 1 << sf, lead = LORA_LEAD_CHIPS_SF(pre, sf, n), start = 2200 + (rand32() % 512);
         double rate = (bw == 203125 ? 39. / 64 : bw / 250000.) * (1 + ppm * 1e-6);
         /* Complex white noise has two independent components. Set the
@@ -90,6 +124,13 @@ int main(int argc, char **argv)
                 double at = (seq * 256 + k) * rate - start + timing;
                 if (at < 0 || at >= lead + ns * n)
                     continue;
+                if (tx) {
+                    unsigned sample = IQ_LEAD + (unsigned)(at * IQ_RATE / bw);
+                    double phase = tx_phase(sample, &index, segments_count) + offset * at;
+                    iq[2 * k] = lrint(amp * cos(2 * M_PI * phase));
+                    iq[2 * k + 1] = lrint(-amp * sin(2 * M_PI * phase));
+                    continue;
+                }
                 unsigned sym = 0;
                 int down = 0;
                 double x;

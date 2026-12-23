@@ -1,0 +1,56 @@
+--- a/src/Dispatcher.h
++++ b/src/Dispatcher.h
+@@ -156,4 +156,9 @@
+   }
+
++  bool transmitDue() const {
++    return (outbound && (_radio->isSendComplete() || millisHasNowPassed(outbound_expiry))) ||
++           (!outbound && millisHasNowPassed(next_tx_time) && _mgr->getOutboundCount(_ms->getMillis()));
++  }
++
+   virtual DispatcherAction onRecvPacket(Packet* pkt) = 0;
+
+--- a/src/helpers/StaticPoolPacketManager.h
++++ b/src/helpers/StaticPoolPacketManager.h
+@@ -27,4 +27,5 @@
+ public:
+   StaticPoolPacketManager(int pool_size);
++  bool inboundDue(uint32_t now) const { return rx_queue.countBefore(now) != 0; }
+
+   mesh::Packet* allocNew() override;
+--- a/src/helpers/BaseChatMesh.h
++++ b/src/helpers/BaseChatMesh.h
+@@ -93,4 +93,7 @@
+   }
+
++  bool chatDue() const {
++    return _pendingLoopback || (txt_send_timeout && millisHasNowPassed(txt_send_timeout));
++  }
+   void bootstrapRTCfromContacts();
+
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -2659,4 +2659,6 @@
+ // To check if there is pending work
+ bool MyMesh::hasPendingWork() const {
+-  return _mgr->getOutboundTotal() > 0 || dirty_contacts_expiry != 0;
+-}
++  return transmitDue() || static_cast<StaticPoolPacketManager*>(_mgr)->inboundDue(_ms->getMillis()) ||
++         chatDue() || _iter_started || _serial->isWriteBusy() ||
++         (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry));
++}
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -1523,4 +1523,10 @@
+   if (bridge.isRunning()) return true;  // bridge needs WiFi radio, can't sleep
+ #endif
+-  return _mgr->getOutboundTotal() > 0;
+-}
++  return transmitDue() || static_cast<StaticPoolPacketManager*>(_mgr)->inboundDue(_ms->getMillis()) ||
++         (next_flood_advert && millisHasNowPassed(next_flood_advert)) ||
++         (next_local_advert && millisHasNowPassed(next_local_advert)) ||
++         (set_radio_at && millisHasNowPassed(set_radio_at)) ||
++         (revert_radio_at && millisHasNowPassed(revert_radio_at)) ||
++         (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) ||
++         getRTCClock()->getCurrentTime() >= last_read_time + SENSOR_READ_INTERVAL_SECS;
++}
