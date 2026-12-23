@@ -11,7 +11,7 @@
    bool _signal_report_enabled;
    uint16_t _agc_reset_interval_sec;
    uint32_t _next_agc_reset_ms;
-@@ -265,6 +269,22 @@
+@@ -265,6 +269,27 @@
              mesh::Radio& radio, mesh::MainBoard& board, SensorManager& sensors);
 
    void begin();
@@ -21,6 +21,11 @@
 +    _success = success;
 +  }
 +  void consume(uint8_t b);
++  bool freqcal_pending = false;
++  void freqcalReply(const char *text) {
++    freqcal_pending = false;
++    writeHardwareFrame(HW_RESP(0x6a), (const uint8_t *)text, strlen(text));
++  }
 +  bool pending() const {
 +    return _has_pending_tx || isTxBusy() || isHostOutputBackedUp() || _fem_op_count || _restart;
 +  }
@@ -56,10 +61,12 @@
        _rx_escaped = false;
        _rx_active = true;
 -      continue;
-+      return;
-     }
-
+-    }
+-
 -    if (!_rx_active) continue;
++      return;
++    }
++
 +    if (!_rx_active) return;
 
      if (b == KISS_FESC) {
@@ -113,7 +120,19 @@
      _radio.resetAGC();
      _next_agc_reset_ms = now + (uint32_t)_agc_reset_interval_sec * 1000;
    }
-@@ -485,7 +495,9 @@
+@@ -328,6 +338,11 @@
+
+ void KissModem::handleHardwareCommand(uint8_t sub_cmd, const uint8_t* data, uint16_t len) {
+   switch (sub_cmd) {
++    case 0x6a:
++      if (len) writeHardwareError(HW_ERR_INVALID_LENGTH);
++      else if (pending() || freqcal_pending) writeHardwareError(HW_ERR_TX_BUSY);
++      else freqcal_pending = true;
++      break;
+     case HW_CMD_GET_IDENTITY:
+       handleGetIdentity();
+       break;
+@@ -485,7 +500,9 @@
      case TX_SENDING:
        if (_radio.isSendComplete()) {
          _radio.onSendFinished();
@@ -124,7 +143,7 @@
        } else if (millis() - _tx_timer >= _radio.getEstAirtimeFor(_pending_tx_len) * KISS_TX_TIMEOUT_FACTOR) {
          _radio.onSendFinished();
          setTxDonePending(0x00);
-@@ -493,6 +505,8 @@
+@@ -493,6 +510,8 @@
        break;
 
      case TX_DONE_PENDING:
@@ -133,7 +152,7 @@
        if (queuePendingTxDone()) {
          _has_pending_tx = false;
          _tx_state = TX_IDLE;
-@@ -502,6 +516,10 @@
+@@ -502,6 +521,10 @@
  }
 
  void KissModem::onPacketReceived(int8_t snr, int8_t rssi, const uint8_t* packet, uint16_t len) {
@@ -144,7 +163,7 @@
    if (queueFrame(KISS_CMD_DATA, packet, len) && _signal_report_enabled) {
      uint8_t meta[2] = { (uint8_t)snr, (uint8_t)rssi };
      writeHardwareFrame(HW_RESP_RX_META, meta, 2);
-@@ -622,6 +640,18 @@
+@@ -622,6 +645,18 @@
      writeHardwareError(HW_ERR_INVALID_LENGTH);
      return;
    }
@@ -163,10 +182,12 @@
    if (!_setRadioCallback) {
      writeHardwareError(HW_ERR_NO_CALLBACK);
      return;
-@@ -641,6 +671,15 @@
+@@ -639,6 +674,15 @@
+ void KissModem::handleSetTxPower(const uint8_t* data, uint16_t len) {
+   if (len < 1) {
      writeHardwareError(HW_ERR_INVALID_LENGTH);
-     return;
-   }
++    return;
++  }
 +  if (_apply) {
 +    if (isActuallyTransmitting()) return writeHardwareError(HW_ERR_TX_BUSY);
 +    RadioConfig next = _config;
@@ -174,12 +195,10 @@
 +    if (!_apply(next)) return writeHardwareError(HW_ERR_INVALID_PARAM);
 +    _config = next;
 +    writeHardwareFrame(HW_RESP_OK, nullptr, 0);
-+    return;
-+  }
-   if (!_setTxPowerCallback) {
-     writeHardwareError(HW_ERR_NO_CALLBACK);
      return;
-@@ -678,6 +717,7 @@
+   }
+   if (!_setTxPowerCallback) {
+@@ -678,6 +722,7 @@
    }
 
    float rssi = _getCurrentRssiCallback();
@@ -187,7 +206,7 @@
    int8_t rssi_byte = (int8_t)rssi;
    writeHardwareFrame(HW_RESP(HW_CMD_GET_CURRENT_RSSI), (uint8_t*)&rssi_byte, 1);
  }
-@@ -700,6 +740,7 @@
+@@ -700,6 +745,7 @@
 
  void KissModem::handleGetNoiseFloor() {
    int16_t noise_floor = _radio.getNoiseFloor();
@@ -195,7 +214,7 @@
    writeHardwareFrame(HW_RESP(HW_CMD_GET_NOISE_FLOOR), (uint8_t*)&noise_floor, 2);
  }
 
-@@ -720,6 +761,7 @@
+@@ -720,6 +766,7 @@
 
  void KissModem::handleGetBattery() {
    uint16_t mv = _board.getBattMilliVolts();
@@ -203,7 +222,7 @@
    writeHardwareFrame(HW_RESP(HW_CMD_GET_BATTERY), (uint8_t*)&mv, 2);
  }
 
-@@ -754,9 +796,7 @@
+@@ -754,9 +801,7 @@
 
  void KissModem::handleReboot() {
    writeHardwareFrame(HW_RESP_OK, nullptr, 0);

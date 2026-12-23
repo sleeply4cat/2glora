@@ -1,3 +1,6 @@
+#ifdef GLORA_FREQCAL
+#include "freqcal.h"
+#endif
 #include "air14.h"
 /*
  * Continuous acquisition on both CPU cores.
@@ -743,6 +746,9 @@ unsigned capture_run(unsigned seconds)
     for (unsigned i = 0; i < sizeof(ring) / 4; i++)
         state[i] = 0;
     ring.duration_ticks = (uint64_t)seconds * TICKS_PER_SECOND;
+#ifdef GLORA_FREQCAL
+    if (fc_active) ring.duration_ticks = 32800000u;
+#endif
     unsigned pairs_per_tick = radio_pairs_per_tick();
     ring.dump_control = radio_dump_control();
     ring.max_bank_age = MAX_BANK_AGE_PAIRS / pairs_per_tick;

@@ -66,6 +66,7 @@ public:
     bool startSendRaw(const uint8_t *bytes, int len) override;
     bool isReceiving() override;
     void endCapture(bool ok, bool interrupted, bool activity);
+    const glora_config &activeProfile() const { return profile; }
     bool diagnostics(const char *command, char *reply) const;
     float getLastRSSI() const override { return last_rssi; }
 #ifdef CONFIG_IDF_TARGET_ESP32C3

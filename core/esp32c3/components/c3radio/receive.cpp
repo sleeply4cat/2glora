@@ -3,6 +3,9 @@
 // then process the completed half while the next one is being filled.
 #include "c3_radio.h"
 #include "iq_banks.h"
+#ifdef GLORA_FREQCAL
+#include "freqcal.h"
+#endif
 #include <cstdio>
 #include "esp_cpu.h"
 #include "esp_timer.h"
@@ -22,7 +25,7 @@
 static constexpr unsigned duration = 81920; // 8192 samples at 160/16 MHz
 // One complex int8 pair per phase. A and B mirror phase 1 except for
 // B's wrap guard. The active mirror changes only inside sample().
-static uint16_t ring[RX_RING_SIZE/2];
+alignas(4) static uint16_t ring[RX_RING_SIZE/2];
 static uint16_t *mirror;
 static RTC_NOINIT_ATTR uint16_t shared[GUARD_WORDS*2];
 static RTC_NOINIT_ATTR uint32_t edge[GUARD_WORDS];
@@ -198,6 +201,10 @@ void IRAM_ATTR Capture::sample()
         }
     }
     auto src = const_cast<const uint32_t *>(raw);
+#ifdef GLORA_FREQCAL
+    if (fc_active) fc_feed(src, HALF);
+    else
+#endif
     if (bw == 125000) decimate<125000>(*this, src);
     else if (bw == 62500) decimate<62500>(*this, src);
     else decimate<203125>(*this, src);
@@ -257,6 +264,12 @@ static bool capture(unsigned sf, unsigned samples)
     DUMP = 0x80034000;
     pump.deadline = esp_cpu_get_cycle_count() + duration + 160;
     pump.active = true;
+#ifdef GLORA_FREQCAL
+    if (fc_active) {
+        while (pump.active && fc_count < FC_PAIRS) pump.sample();
+        return fc_count == FC_PAIRS;
+    }
+#endif
     unsigned hits = 0, probe = 2 * n, hold = 0;
     while (pump.active && (pump.written < samples || receiving)) {
         pump.sample();
@@ -330,6 +343,34 @@ static void collect(void *)
     }
 }
 
+static void run_worker(unsigned sf, unsigned samples)
+{
+    if (!worker_task) {
+        ready = xSemaphoreCreateBinaryStatic(&ready_buf);
+        worker_task = xTaskCreateStatic(collect, "iq", sizeof work_stack, nullptr, configMAX_PRIORITIES - 1, work_stack, &worker);
+    }
+    requested_sf = sf;
+    requested_samples = samples;
+    xTaskNotifyGive(worker_task);
+    xSemaphoreTake(ready, portMAX_DELAY);
+}
+
+#ifdef GLORA_FREQCAL
+extern "C" unsigned c3_measure_clock(struct fc_result out[2])
+{
+    static_assert(sizeof ring >= FC_BYTES);
+    pump = {};
+    pump.bw = 125000;
+    unsigned start = overruns;
+    fc_begin(ring);
+    run_worker(7, 0);
+    fc_active = false;
+    if (!result || overruns != start) return GLORA_FAILED;
+    fc_finish(out);
+    return GLORA_OK;
+}
+#endif
+
 unsigned c3_rx_run(const glora_config *cfg, unsigned ms, glora_receiver receive,
                    bool (*stop)(void), glora_rx_stats *stats)
 {
@@ -354,14 +395,7 @@ unsigned c3_rx_run(const glora_config *cfg, unsigned ms, glora_receiver receive,
         rx.circular = true;
         rx.run(reinterpret_cast<int16_t *>(ring), 0, sf, true, 0, false);
         receiving = false;
-        if (!worker_task) {
-            ready = xSemaphoreCreateBinaryStatic(&ready_buf);
-            worker_task = xTaskCreateStatic(collect, "iq", sizeof work_stack, nullptr, configMAX_PRIORITIES - 1, work_stack, &worker);
-        }
-        requested_sf = sf;
-        requested_samples = (uint64_t)us * 2 * bw / 1000000;
-        xTaskNotifyGive(worker_task);
-        xSemaphoreTake(ready, portMAX_DELAY);
+        run_worker(sf, (uint64_t)us * 2 * bw / 1000000);
         bool ok = result;
         receiving = false;
         // The application can poll only between grants. Hold activity

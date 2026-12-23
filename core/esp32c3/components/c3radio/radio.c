@@ -1,3 +1,8 @@
+#ifdef GLORA_FREQCAL
+#include "freqcal.h"
+#else
+#define fc_corrected(hz) (hz)
+#endif
 #include "c3_radio.h"
 #include "lora_enc.h"
 #include "lora_txstep.h"
@@ -128,7 +133,7 @@ static bool valid(const glora_config *cfg)
 bool glora_configure(const glora_config *cfg, int32_t offset)
 {
     if (!valid(cfg)) return false;
-    int64_t hz = (int64_t)cfg->hz + offset;
+    int64_t hz = (int64_t)fc_corrected(cfg->hz) + offset;
     if (hz < GLORA_MIN_HZ || hz > GLORA_MAX_HZ) return false;
     gain = 46;
     c3_reset_rx();
@@ -247,7 +252,8 @@ unsigned glora_send(const glora_config *cfg, const uint8_t *data, unsigned len, 
     w->count = k;
     w->n = 1u << cfg->sf;
     unsigned bw = cfg->bandwidth;
-    uint32_t centre = cfg->hz;
+    uint32_t centre = fc_corrected(cfg->hz);
+    if (centre < GLORA_MIN_HZ || centre > GLORA_MAX_HZ) return GLORA_INVALID;
     uint32_t word = ((uint64_t)centre * 65536 + 15000000) / 30000000 - 32 * 65536;
     lora_tx_upd_init(&w->pll, word, 0, bw);
     uint64_t period = ((uint64_t)160000000 << 16) / bw;
@@ -285,3 +291,17 @@ unsigned glora_send(const glora_config *cfg, const uint8_t *data, unsigned len, 
     if (stats) *stats = late;
     return (!ready || !restored || (late >> 16)) ? GLORA_FAILED : GLORA_OK;
 }
+
+#ifdef GLORA_FREQCAL
+extern unsigned c3_measure_clock(struct fc_result out[2]);
+unsigned glora_freqcal(const glora_config *cfg, struct fc_result out[2])
+{
+    if (sleeping || !valid(cfg)) return GLORA_INVALID;
+    rx_hz = FC_LO;
+    receive_mode();
+    c3_set_gain(58);
+    unsigned status = c3_measure_clock(out);
+    if (!glora_configure(cfg, 0)) return 255;
+    return status;
+}
+#endif

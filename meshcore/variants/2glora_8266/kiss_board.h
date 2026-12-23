@@ -107,6 +107,11 @@ void setup() {
 
 void loop() {
   readHost();
+  if (kiss_freqcal_pending()) {
+    char reply[128];
+    fc_command(&settings, false, reply);
+    kiss_freqcal_reply(reply);
+  }
   kiss_tick();
   unsigned window = kiss_idle_window(6000);
   if (window) glora_poll(window);

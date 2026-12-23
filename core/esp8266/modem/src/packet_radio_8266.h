@@ -1,6 +1,6 @@
 #pragma once
 #include <StackThunk.h>
-#include "../../../lora/packet_radio.h"
+#include "../../../lora/freqcal.h"
 extern "C" void set_rf_freq_offset(unsigned, unsigned, int);
 
 static glora_config settings = {2447000000u, 125000, 7, 5, 0};
@@ -51,13 +51,17 @@ bool glora_configure(const glora_config *config, int32_t offset) {
   if (config->bandwidth != 125000) return false;
 #endif
   if (config->power < -30 || config->power > 12) return false;
-  if (!wifiUp || config->hz != settings.hz || config->bandwidth != packetBandwidth) {
+  static uint32_t tuned;
+  uint32_t centre = fc_corrected(config->hz);
+  if (centre < GLORA_MIN_HZ || centre > GLORA_MAX_HZ) return false;
+  if (!wifiUp || centre != tuned || config->bandwidth != packetBandwidth) {
     // Set the analogue channel near the requested centre, then tune the PLL
     // directly. libphy's signed offset is expressed in 1/1024 MHz.
     int khz = config->hz / 1000;
     int channel = std::clamp(1 + (khz - 2412000 + 2500) / 5000, 1, 11);
     if (wifi_get_channel() != channel && !wifi_set_channel(channel)) return false;
-    tunePll(config->hz);
+    tunePll(centre);
+    tuned = centre;
     resetGain();
     lastBusy = 0;
   }
@@ -75,6 +79,8 @@ bool glora_configure(const glora_config *config, int32_t offset) {
   relayCfo = 0;
   return true;
 }
+
+#include "freqcal_8266.h"
 
 unsigned glora_send(const glora_config *config, const uint8_t *data, unsigned length, uint32_t *stats) {
   if (!buf || !wifiUp) return GLORA_BUSY;

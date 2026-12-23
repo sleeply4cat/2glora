@@ -21,6 +21,15 @@ cc -O2 -ffp-contract=off -Icore/lora -I"$air" -I"$air/../protocol" \
     tests/air14_packet.c "$air/air14.c" core/lora/lora_{demod,dsp,phy,enc,synth,agc,selftest}.c -lm -o "$tmp/packet"
 "$tmp/packet"
 
+for target in host ESP8266 CONFIG_IDF_TARGET_ESP32C3; do
+    flags=()
+    if [[ $target != host ]]; then flags+=("-D$target"); fi
+    cc -O2 -Wall -Wextra -Icore/lora "${flags[@]}" meshcore/tests/freqcal.c core/lora/freqcal.c -lm -o "$tmp/freqcal"
+    "$tmp/freqcal"
+done
+c++ -std=c++17 -Wall -Wextra meshcore/tests/auto_freqcal.cpp -o "$tmp/auto_freqcal"
+"$tmp/auto_freqcal"
+
 up=meshcore/upstream
 for board in s3 c3 esp8266; do
     args=()

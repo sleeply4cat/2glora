@@ -1,3 +1,6 @@
+#ifdef GLORA_FREQCAL
+#include "freqcal.h"
+#endif
 /*
  * Packet queue between the two DSP lanes and the USB endpoint.
  *
@@ -480,6 +483,15 @@ void stream_unit(uint32_t sequence, const uint32_t *cur, const uint32_t *prev, u
 void stream_unit_rf(uint32_t sequence, const uint32_t *cur, const uint32_t *prev, unsigned first, unsigned count,
                     uint32_t start, uint32_t out_start)
 {
+#ifdef GLORA_FREQCAL
+    if (fc_active) {
+        unsigned part = LINK_RING_PAIRS - first;
+        if (part > count) part = count;
+        fc_feed(cur + first, part);
+        if (part < count) fc_feed(cur, count - part);
+        return;
+    }
+#endif
     unit_body(0, true, sequence, cur, prev, first, count, start, out_start);
 }
 #endif

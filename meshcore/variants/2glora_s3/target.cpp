@@ -1,4 +1,7 @@
 #include "target.h"
+#ifdef GLORA_FREQCAL
+#include "freqcal.h"
+#endif
 #include "packet_radio.h"
 static_assert(TX_MIN_HZ == GLORA_MIN_HZ && TX_MAX_HZ == GLORA_MAX_HZ);
 #include <SPIFFS.h>
@@ -184,6 +187,8 @@ void GloraBoard::reboot()
 
 bool GloraBoard::handleCommand(const char *command, uint32_t, char *reply)
 {
+    extern bool autoFreqcalCommand(const char *, char *);
+    if (autoFreqcalCommand(command, reply)) return true;
     if (radio_driver.diagnostics(command, reply)) return true;
     if (strcmp(command, "get board.temp") == 0) {
         float value = getMCUTemperature();
@@ -294,6 +299,12 @@ bool GloraRadio::isReceiving()
 
 bool GloraRadio::diagnostics(const char *command, char *reply) const
 {
+#ifdef GLORA_FREQCAL
+    if (!strcmp(command, "freqcal")) {
+        fc_command(&profile, true, reply);
+        return true;
+    }
+#endif
 #ifndef CONFIG_IDF_TARGET_ESP32C3
     if (!strcmp(command, "get radio.backend")) {
         strcpy(reply, "> AIR14");

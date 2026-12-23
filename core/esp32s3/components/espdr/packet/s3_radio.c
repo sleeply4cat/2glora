@@ -1,3 +1,8 @@
+#ifdef GLORA_FREQCAL
+#include "freqcal.h"
+#else
+#define fc_corrected(hz) (hz)
+#endif
 #include "s3_radio.h"
 #include "air14.h"
 #include "esp_err.h"
@@ -69,7 +74,7 @@ bool glora_configure(const glora_config *profile, int32_t offset)
 {
     if (!profile || !glora_valid_frequency(profile->hz) ||
         !glora_valid_modulation(profile->bandwidth, profile->sf, profile->cr)) return false;
-    const int64_t hz = (int64_t)profile->hz + offset;
+    const int64_t hz = (int64_t)fc_corrected(profile->hz) + offset;
     if (hz < TX_MIN_HZ || hz > TX_MAX_HZ) return false;
     uint32_t effective;
     const bool ok = radio_set(ESP_SET_LO, hz, &effective) == CTL_OK &&
@@ -147,8 +152,31 @@ unsigned glora_send(const glora_config *config, const uint8_t *data, unsigned le
 {
     if (!config || !glora_valid_frequency(config->hz)) return CTL_BAD_ARGUMENT;
     const struct iq_profile phy = {config->sf, config->bandwidth, config->cr};
-    return espdr_send_iq(&phy, config->hz, config->power, data, length, stats);
+    return espdr_send_iq(&phy, fc_corrected(config->hz), config->power, data, length, stats);
 }
 
 bool glora_sleep(void) { radio_bench_sleep(); return true; }
 bool glora_wake(void) { radio_bench_wake(); return true; }
+
+#ifdef GLORA_FREQCAL
+static bool keep_capture(void) { return false; }
+unsigned glora_freqcal(const glora_config *profile, struct fc_result result[2])
+{
+    _Static_assert(LORA_DEM_RING_RAM_BYTES >= FC_BYTES, "frequency workspace");
+    uint32_t effective;
+    unsigned status = GLORA_FAILED;
+    if (!lora_demod_set(0) && !radio_set(ESP_SET_LO, FC_LO, &effective) &&
+        !radio_set(ESP_SET_FILTER, 48*257, &effective) &&
+        !radio_set(120, 0, &effective) && !radio_set(ESP_SET_GAIN, 60, &effective)) {
+        capture_set_application_poll(keep_capture);
+        fc_begin(stream_ram);
+        status = capture_run(3);
+        fc_active = false;
+        if (!status && fc_count == FC_PAIRS) fc_finish(result);
+        else if (!status) status = GLORA_FAILED;
+    }
+    capture_set_application_poll(stop_requested);
+    if (!glora_configure(profile, 0)) return 255;
+    return status;
+}
+#endif

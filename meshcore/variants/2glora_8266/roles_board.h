@@ -2,6 +2,9 @@
 #include <flash_hal.h>
 #include "../../../core/lora/packet_radio.h"
 #include "MyMesh.h"
+#include "../../platform/auto_freqcal.h"
+
+static AutoFreqcal calibration;
 
 static bool txResult;
 static struct {
@@ -34,7 +37,9 @@ mesh::LocalIdentity radio_new_identity() { return mesh::LocalIdentity(&hardwareR
 
 void GloraBoard::reboot() { Serial.flush(); ESP.restart(); }
 bool GloraBoard::handleCommand(const char *cmd, uint32_t, char *out) {
-  if (!strcmp(cmd, "get radio.memory"))
+  if (calibration.command(cmd, out, LittleFS, settings, millis())) return true;
+  if (!strcmp(cmd, "freqcal")) fc_command(&settings, true, out);
+  else if (!strcmp(cmd, "get radio.memory"))
     sprintf(out, "> heap=%u largest=%u", ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
   else if (!strcmp(cmd, "get radio.active"))
     sprintf(out, "> %u.%03u,%u.%03u,%u,%u", settings.hz / 1000000, settings.hz / 1000 % 1000,
@@ -188,6 +193,7 @@ extern "C" void role_step() {
 #else
     if (!begin_repeater(node, LittleFS)) return;
 #endif
+    calibration.begin(LittleFS, settings, millis());
     ready = true;
   }
   rtc_clock.tick();
@@ -197,6 +203,8 @@ extern "C" void role_step() {
   node.loop();
   if (radio_driver.isSendComplete()) node.loop();
   windowMs = node.captureWindow();
+  if (calibration.due(millis()) && !receivedPacket.len && !radio_driver.isSendComplete())
+    calibration.run(settings, millis());
 }
 extern "C" void thunk_role_step();
 make_stack_thunk(role_step)

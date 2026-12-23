@@ -9,6 +9,10 @@ if(GLORA_PACKET_RADIO)
 endif()
 
 list(APPEND ESPDR_SOURCES air14/air14.c)
+if(MC_ROLE)
+    list(APPEND ESPDR_SOURCES "${2GLORA_MODEM}/freqcal.c")
+    set_source_files_properties("${2GLORA_MODEM}/freqcal.c" PROPERTIES COMPILE_OPTIONS "-O3")
+endif()
 
 idf_component_register(
     SRCS ${ESPDR_SOURCES} ${packet_sources} port/sdk_platform.c port/capture_run_mask.c port/core1_entry.S

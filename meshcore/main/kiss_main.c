@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "modem.h"
+#include "freqcal.h"
 #ifdef CONFIG_IDF_TARGET_ESP32C3
 #include "c3_radio.h"
 #include "esp_cpu.h"
@@ -239,6 +240,7 @@ static bool poll_modem(void)
         int value = serial_try_read();
         if (value < 0) break;
         kiss_input(value);
+        if (kiss_freqcal_pending()) return true;
     }
     kiss_tick();
     uint32_t ms = milliseconds();
@@ -298,6 +300,12 @@ void app_main(void)
             uint32_t stats;
             completion = glora_send(&phy, packet, packet_length, &stats) == GLORA_OK;
             packet = NULL;
+            kiss_tick();
+        }
+        if (kiss_freqcal_pending()) {
+            char reply[128];
+            fc_command(&phy, false, reply);
+            kiss_freqcal_reply(reply);
             kiss_tick();
         }
         if (glora_poll(0)) vTaskDelay(pdMS_TO_TICKS(100));

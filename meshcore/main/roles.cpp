@@ -2,6 +2,14 @@
 #include <helpers/ArduinoHelpers.h>
 #include "MyMesh.h"
 #include "target.h"
+#include "auto_freqcal.h"
+
+// The main task owns the state for its entire service loop.
+static AutoFreqcal *automatic;
+bool autoFreqcalCommand(const char *cmd, char *reply)
+{
+    return automatic && automatic->command(cmd, reply, SPIFFS, radio_driver.activeProfile(), millis());
+}
 #include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -56,7 +64,7 @@ static bool poll_capture()
         if (now < check_at) return false;
         check_at = now + 24000;
         if (!glora_busy()) radio_driver.sampleChannel();
-        if (!Serial.available() && !running_mesh->hasPendingWork()) return false;
+        if (!Serial.available() && !running_mesh->hasPendingWork() && !automatic->due(millis())) return false;
         // Bound delivery latency from the first outstanding event, not
         // from capture start. A maximum SF8/62.5 frame lasts 2.32 s.
         stop_by = now + 3000000;
@@ -149,6 +157,9 @@ extern "C" void app_main()
 #ifndef CONFIG_IDF_TARGET_ESP32C3
     running_mesh = &mesh;
 #endif
+    AutoFreqcal calibration;
+    automatic = &calibration;
+    calibration.begin(SPIFFS, radio_driver.activeProfile(), millis());
     for (;;) {
 #if MC_COMPANION
         interface.loop();
@@ -158,6 +169,9 @@ extern "C" void app_main()
         mesh.loop();
         // If TX just completed, acknowledge it before blocking in another capture.
         if (radio_driver.isSendComplete()) mesh.loop();
+        if (calibration.due(millis()) && !radio_driver.hasPacket() && !radio_driver.isSendComplete() &&
+            !glora_busy())
+            calibration.run(radio_driver.activeProfile(), millis());
 #ifndef CONFIG_IDF_TARGET_ESP32C3
         stop_by = 0;
 #endif

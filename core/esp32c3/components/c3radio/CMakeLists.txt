@@ -1,5 +1,8 @@
 set(phy "${CMAKE_CURRENT_LIST_DIR}/../../../lora")
-idf_component_register(SRCS "irq.c" "radio.c" "receive.cpp" "${phy}/lora_phy.c" "${phy}/lora_enc.c"
+if(MC_ROLE)
+    set(clock_source "${phy}/freqcal.c")
+endif()
+idf_component_register(SRCS ${clock_source} "irq.c" "radio.c" "receive.cpp" "${phy}/lora_phy.c" "${phy}/lora_enc.c"
     INCLUDE_DIRS "." "${phy}"
     PRIV_REQUIRES esp_phy esp_timer heap)
 target_compile_definitions(${COMPONENT_LIB} PRIVATE GLORA_PACKET_RADIO=1)

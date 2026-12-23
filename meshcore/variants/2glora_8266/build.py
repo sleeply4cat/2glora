@@ -14,6 +14,7 @@ env.Append(LINKFLAGS=["-Wl,-Map,$BUILD_DIR/kiss.map"],
 # The ESP8266 linker script selects *.cpp.o and *.c.o for flash.
 suffix = env["OBJSUFFIX"]
 env.Replace(OBJSUFFIX=".cpp.o")
+env.BuildSources("$BUILD_DIR/clock", str(mc.parent / "core/lora"), src_filter=["+<freqcal.c>"])
 units = "BigNumberUtil Crypto Curve25519 Ed25519 Hash SHA512 SHA256 AES128 AESCommon BlockCipher Cipher"
 env.BuildSources("$BUILD_DIR/crypto", str(lib), src_filter=["+<%s.cpp>" % f for f in units.split()])
 filters = ["+<*.c>", "+<*.cpp>", "-<verify.c>"]

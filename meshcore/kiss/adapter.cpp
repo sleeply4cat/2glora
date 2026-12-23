@@ -126,5 +126,7 @@ void kiss_received(const uint8_t *p, uint8_t len, int8_t snr, int8_t rssi) {
     modem.onPacketReceived(snr, rssi, p, len);
 }
 void kiss_rx_error() { ++errors; }
+bool kiss_freqcal_pending() { return modem.freqcal_pending; }
+void kiss_freqcal_reply(const char *text) { modem.freqcalReply(text); }
 bool kiss_pending() { return modem.pending(); }
 uint32_t kiss_idle_window(uint32_t maximum) { return modem.idleWindow(maximum); }

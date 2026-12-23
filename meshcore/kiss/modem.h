@@ -37,6 +37,8 @@ void kiss_input(uint8_t byte);
 void kiss_tick(void);
 void kiss_received(const uint8_t *data, uint8_t length, int8_t snr4, int8_t rssi);
 void kiss_rx_error(void);
+bool kiss_freqcal_pending(void);
+void kiss_freqcal_reply(const char *text);
 bool kiss_pending(void);
 uint32_t kiss_idle_window(uint32_t maximum_ms);
 
