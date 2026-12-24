@@ -60,7 +60,7 @@ Connect a second S3 running the packaged KISS image. After the first-boot check,
 
 Each command exercises all 36 SF/BW/CR combinations at a common nominal frequency. KISS checks the entire PHY payload and metadata in both directions. Companion checks the USB raw log, received payload and outbound data. Its 176-byte USB frame leaves room for a 173-byte radio packet in the raw log. Repeater checks a tagged Discovery response and direct forwarding with one hop removed. The 250-byte direct packet uses 64 bytes of path and 184 bytes of payload.
 
-For a controlled test with the C3 raw console as the second device, append `--c3-test-hz HZ` with the chosen fixed test frequency in Hz. This option does not use received packets to change any setting. Keep compensated tests separate from ordinary release results. The test requests nominal power 18 on KISS and 7 on the C3 console. It returns the console to 2447 MHz, 125 kHz, SF7, CR 4/5 on exit.
+For a controlled test with the C3 raw console as the second device, append `--c3-test-hz HZ` with the chosen fixed test frequency in Hz. This option does not use received packets to change any setting. Keep compensated tests separate from ordinary release results. KISS defaults to 18 dBm. Append `--kiss-power 7` to select 7 dBm on every KISS endpoint, including during profile reset. Companion and Repeater retain their configured power. The C3 raw test console uses 7 dBm. It returns the console to 2447 MHz, 125 kHz, SF7, CR 4/5 on exit.
 
 ### Companion band edges after calibration
 

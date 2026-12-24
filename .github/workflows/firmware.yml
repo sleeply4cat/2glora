@@ -164,7 +164,11 @@ jobs:
             echo "[SHA256SUMS]($base/SHA256SUMS) · [Source ${GITHUB_SHA:0:8}]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA)"
           } > notes.md
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            flags=()
+            if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then
+              flags+=(--prerelease --latest=false)
+            fi
+            gh release create "$GITHUB_REF_NAME" "${flags[@]}" --verify-tag --title "$GITHUB_REF_NAME" \
               --notes-file notes.md *.bin SHA256SUMS
             exit 0
           fi

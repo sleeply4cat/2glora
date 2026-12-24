@@ -63,14 +63,14 @@ def request(port, code, data=b"", response=None):
     return result[2:]
 
 
-def configure(port, sf, bw, cr):
+def configure(port, sf, bw, cr, power=18):
     if isinstance(port, C3Bench):
         return port.set(port.hz, sf, bw, cr)
     profile = struct.pack("<IIBB", 2447000000, bw, sf, cr)
     request(port, 9, profile, 0xf0)
     assert request(port, 11) == profile
-    request(port, 10, bytes([18]), 0xf0)
-    assert request(port, 12) == bytes([18])
+    request(port, 10, bytes([power]), 0xf0)
+    assert request(port, 12) == bytes([power])
     port.write(encode(b"\x01\x02") + encode(b"\x02\xff") + encode(b"\x05\0"))
     assert request(port, 25, b"\1", 0x9a) == b"\1"
 
@@ -160,10 +160,10 @@ def routed(public, n):
     return b"\x3e\1" + public[:1] + body, b"\x3e\0" + body
 
 
-def run(dut, peer, role, lengths):
+def run(dut, peer, role, lengths, kiss_power=18):
     if role == "repeater":
         repeater_profile(dut, 7, 125000, 5)
-        configure(peer, 7, 125000, 5)
+        configure(peer, 7, 125000, 5, kiss_power)
         time.sleep(.2)
         public = discovery(peer)
         print("Discovery", public.hex())
@@ -177,13 +177,13 @@ def run(dut, peer, role, lengths):
         for bw in [125000, 203125, 62500]:
             for cr in range(5, 9):
                 print(sf, bw, cr, flush=True)
-                configure(peer, sf, bw, cr)
+                configure(peer, sf, bw, cr, kiss_power)
                 if role == "repeater":
                     repeater_profile(dut, sf, bw, cr)
                 elif role == "companion":
                     companion_profile(dut, sf, bw, cr)
                 else:
-                    configure(dut, sf, bw, cr)
+                    configure(dut, sf, bw, cr, kiss_power)
                 for n in lengths:
                     time.sleep(.12)
                     packet = b"\x3e\0" + os.urandom(n-2)
@@ -219,6 +219,8 @@ if __name__ == "__main__":
     parser.add_argument("peer")
     parser.add_argument("lengths", nargs="*", type=int)
     parser.add_argument("--c3-test-hz", type=int, help="Use a C3 raw test modem at a fixed test frequency")
+    parser.add_argument("--kiss-power", type=int, choices=range(21), default=18, metavar="DBM",
+                        help="Nominal power for KISS endpoints, 0 to 20 dBm (default 18)")
     args = parser.parse_args()
     lengths = args.lengths or [47, 161]
     bounds = {"kiss": range(2, 256), "repeater": (*range(7, 188), 250),
@@ -233,11 +235,13 @@ if __name__ == "__main__":
             peer = C3Bench(peer, args.c3_test_hz)
             print("C3 bench only, Hz", peer.hz)
         try:
-            run(dut, peer, args.role, lengths)
+            run(dut, peer, args.role, lengths, args.kiss_power)
         finally:
             if isinstance(peer, C3Bench):
                 peer.set(2447000000, 7, 125000, 5)
             else:
-                configure(peer, 7, 125000, 5)
-            {"repeater": repeater_profile, "companion": companion_profile,
-             "kiss": configure}[args.role](dut, 7, 125000, 5)
+                configure(peer, 7, 125000, 5, args.kiss_power)
+            if args.role == "kiss":
+                configure(dut, 7, 125000, 5, args.kiss_power)
+            else:
+                {"repeater": repeater_profile, "companion": companion_profile}[args.role](dut, 7, 125000, 5)
